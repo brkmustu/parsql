@@ -1,17 +1,11 @@
-//! Parsql CLI - Command-line interface for parsql database toolkit
+//! Parsql CLI - Command-line interface for parsql database toolkit.
 
-use clap::{Parser, Subcommand};
 use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
 use colored::Colorize;
-mod commands;
-mod config;
-mod utils;
-mod ui;
+use parsql_cli::{commands, config, ui, MigrateCommands, SchemaCommands};
 
-use commands::migrate;
-use parsql_cli::MigrateCommands;
-
-/// Parsql database toolkit CLI
+/// Parsql database toolkit CLI.
 #[derive(Parser)]
 #[command(
     name = "parsql",
@@ -28,6 +22,10 @@ struct Cli {
     /// Configuration file path
     #[arg(long, default_value = "parsql.toml", global = true)]
     config: String,
+
+    /// Named configuration profile from parsql.toml (e.g. dev, staging, prod)
+    #[arg(long, env = "PARSQL_PROFILE", global = true)]
+    profile: Option<String>,
 
     /// Enable verbose output
     #[arg(short, long, global = true)]
@@ -49,7 +47,32 @@ enum Commands {
         #[command(subcommand)]
         action: MigrateCommands,
     },
-    
+
+    /// Introspect live database schema (tables, columns, indexes, foreign keys)
+    Schema {
+        #[command(subcommand)]
+        action: Option<SchemaCommands>,
+
+        /// Target database URL (overrides global --database-url)
+        #[arg(long)]
+        database_url: Option<String>,
+
+        /// Output schema in JSON format
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Start the Model Context Protocol (MCP) stdio server for AI coding agents
+    Mcp {
+        /// Optional default database URL (overrides global --database-url)
+        #[arg(long)]
+        database_url: Option<String>,
+
+        /// Enable mutating migration_apply tool (read-only + local file creation by default)
+        #[arg(long)]
+        allow_migrate: bool,
+    },
+
     /// Initialize a new parsql project
     Init {
         /// Project name
@@ -58,72 +81,161 @@ enum Commands {
     },
 }
 
-
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    
-    // Set up colored output
+
     colored::control::set_override(true);
-    
-    // Load configuration
-    let config = config::load_config(&cli.config)?;
-    
-    if cli.verbose {
-        println!("{}", "Parsql CLI v0.4.0".bright_blue().bold());
+
+    let mut config = config::load_config(&cli.config)?;
+    if let Some(ref profile_name) = cli.profile {
+        config.apply_profile(profile_name)?;
+    }
+
+    let is_mcp = matches!(cli.command, Some(Commands::Mcp { .. }));
+
+    if cli.verbose && !is_mcp {
+        println!(
+            "{}",
+            format!("Parsql CLI v{}", env!("CARGO_PKG_VERSION"))
+                .bright_blue()
+                .bold()
+        );
+        if let Some(ref active) = config.active_profile {
+            println!("Profile: {}", active.cyan());
+        }
         println!("{}", "================".bright_blue());
     }
-    
-    // Check if we should run in interactive mode
+
     if cli.interactive || cli.command.is_none() {
-        // Launch interactive TUI
-        let database_url = cli.database_url
-            .or(config.database_url.clone());
-        
+        let database_url = cli.database_url.or_else(|| config.database_url.clone());
         return ui::run_tui(database_url, config, cli.verbose);
     }
-    
-    // Otherwise run in command mode
-    match cli.command.unwrap() {
+
+    match cli.command.expect("checked is_some above") {
         Commands::Migrate { action } => {
-            // Some commands don't need database URL
+            let cmd_url = match &action {
+                MigrateCommands::Run { database_url, .. }
+                | MigrateCommands::Rollback { database_url, .. }
+                | MigrateCommands::Status { database_url, .. }
+                | MigrateCommands::AdoptSqlx { database_url, .. } => database_url.clone(),
+                _ => None,
+            };
+
             let needs_db = matches!(
                 action,
-                MigrateCommands::Run { .. } | 
-                MigrateCommands::Rollback { .. } | 
-                MigrateCommands::Status { .. }
+                MigrateCommands::Run { .. }
+                    | MigrateCommands::Rollback { .. }
+                    | MigrateCommands::Status { .. }
+                    | MigrateCommands::AdoptSqlx { .. }
             );
-            
+
+            let resolved_url = cmd_url
+                .or(cli.database_url)
+                .or_else(|| config.database_url.clone());
+
             let database_url = if needs_db {
-                cli.database_url
-                    .or(config.database_url.clone())
-                    .context("Database URL not provided. Use --database-url or set DATABASE_URL env var")?
+                resolved_url.context(
+                    "Database URL not provided. Use --database-url, --profile, or set DATABASE_URL env var",
+                )?
             } else {
-                String::new()
+                resolved_url.unwrap_or_default()
             };
-                
-            migrate::handle_command(action, &database_url, &config, cli.verbose)?;
+
+            commands::migrate::handle_command(action, &database_url, &config, cli.verbose)?;
         }
-        
+
+        Commands::Schema {
+            action,
+            database_url,
+            json,
+        } => {
+            let cmd_url = match &action {
+                Some(SchemaCommands::Dump { database_url, .. })
+                | Some(SchemaCommands::Check { database_url, .. }) => database_url.clone(),
+                None => None,
+            };
+            let resolve_live_url = || -> Result<String> {
+                cmd_url
+                    .clone()
+                    .or_else(|| database_url.clone())
+                    .or_else(|| cli.database_url.clone())
+                    .or_else(|| config.database_url.clone())
+                    .context(
+                        "Database URL not provided. Use --database-url, --profile, or set DATABASE_URL env var",
+                    )
+            };
+
+            match action {
+                None => {
+                    let resolved_url = resolve_live_url()?;
+                    commands::schema::handle_command(&resolved_url, &config, json)?;
+                }
+                Some(SchemaCommands::Dump {
+                    output,
+                    from_migrations,
+                    dialect,
+                    ..
+                }) => {
+                    let source = if let Some(path) = from_migrations {
+                        commands::schema::SchemaSource::Migrations { path, dialect }
+                    } else {
+                        commands::schema::SchemaSource::Live(resolve_live_url()?)
+                    };
+                    commands::schema::handle_dump_from(&source, &config, &output)?;
+                }
+                Some(SchemaCommands::Check {
+                    file,
+                    from_migrations,
+                    dialect,
+                    ..
+                }) => {
+                    let source = if let Some(path) = from_migrations {
+                        commands::schema::SchemaSource::Migrations { path, dialect }
+                    } else {
+                        commands::schema::SchemaSource::Live(resolve_live_url()?)
+                    };
+                    commands::schema::handle_check_from(&source, &config, &file)?;
+                }
+            }
+        }
+
+        Commands::Mcp {
+            database_url,
+            allow_migrate,
+        } => {
+            let resolved_url = database_url
+                .or(cli.database_url)
+                .or_else(|| config.database_url.clone());
+
+            let mcp_cfg = parsql_mcp::McpServerConfig {
+                migrations_dir: std::path::PathBuf::from(&config.migrations.directory),
+                migration_config: config.to_parsql_migration_config(),
+                database_url: resolved_url,
+                active_profile: config.active_profile.clone(),
+                allow_migrate,
+                verbose: cli.verbose,
+            };
+
+            parsql_mcp::run_stdio(mcp_cfg)?;
+        }
+
         Commands::Init { path } => {
             init_project(&path)?;
         }
     }
-    
+
     Ok(())
 }
 
 fn init_project(path: &str) -> Result<()> {
     use std::fs;
     use std::path::Path;
-    
+
     let project_path = Path::new(path);
-    
-    // Create migrations directory
+
     let migrations_dir = project_path.join("migrations");
-    fs::create_dir_all(&migrations_dir)
-        .context("Failed to create migrations directory")?;
-    
-    // Create parsql.toml config file
+    fs::create_dir_all(&migrations_dir).context("Failed to create migrations directory")?;
+
     let config_path = project_path.join("parsql.toml");
     if !config_path.exists() {
         let default_config = r#"# Parsql configuration file
@@ -147,29 +259,31 @@ verify_checksums = true
 # Database connection settings (optional, can use DATABASE_URL instead)
 # [database]
 # url = "postgresql://user:password@localhost/dbname"
+
+# Environment profiles (activate with --profile dev or PARSQL_PROFILE=dev)
+# [profiles.dev]
+# database_url = "sqlite:dev.db"
+#
+# [profiles.prod]
+# database_url = "postgresql://user:password@prod-host/dbname?sslmode=verify-full"
 "#;
-        
-        fs::write(&config_path, default_config)
-            .context("Failed to create parsql.toml")?;
-            
+
+        fs::write(&config_path, default_config).context("Failed to create parsql.toml")?;
         println!("{} Created parsql.toml", "✓".green().bold());
     }
-    
-    // Create .gitignore if it doesn't exist
+
     let gitignore_path = project_path.join(".gitignore");
     if !gitignore_path.exists() {
         fs::write(&gitignore_path, "target/\n*.db\n*.db-journal\n")
             .context("Failed to create .gitignore")?;
-            
         println!("{} Created .gitignore", "✓".green().bold());
     }
-    
-    // Create README.md with basic instructions
+
     let readme_path = project_path.join("README.md");
     if !readme_path.exists() {
         let readme_content = r#"# Parsql Project
 
-This project uses [parsql](https://github.com/vvmspace/parsql) for database management.
+This project uses [parsql](https://github.com/yazdostum-tr/parsql) for database management.
 
 ## Getting Started
 
@@ -185,33 +299,40 @@ This project uses [parsql](https://github.com/vvmspace/parsql) for database mana
    parsql migrate create create_users_table
    ```
 
-3. Run migrations:
+3. Lint migrations:
+   ```bash
+   parsql migrate lint --strict
+   ```
+
+4. Run migrations & inspect schema:
    ```bash
    parsql migrate run
+   parsql schema
    ```
-
-4. Check migration status:
-   ```bash
-   parsql migrate status
-   ```
-
-## Configuration
-
-Edit `parsql.toml` to customize migration settings.
 "#;
-        
-        fs::write(&readme_path, readme_content)
-            .context("Failed to create README.md")?;
-            
+
+        fs::write(&readme_path, readme_content).context("Failed to create README.md")?;
         println!("{} Created README.md", "✓".green().bold());
     }
-    
-    println!("\n{} Parsql project initialized successfully!", "✓".green().bold());
+
+    println!(
+        "\n{} Parsql project initialized successfully!",
+        "✓".green().bold()
+    );
     println!("\nNext steps:");
-    println!("  1. Set your DATABASE_URL environment variable");
-    println!("  2. Create your first migration: {}", "parsql migrate create <name>".cyan());
-    println!("  3. Run migrations: {}", "parsql migrate run".cyan());
-    println!("  4. Rollback to a specific version: {}", "parsql migrate rollback --to <version>".cyan());
-    
+    println!("  1. Set your DATABASE_URL environment variable or configure [profiles.*] in parsql.toml");
+    println!(
+        "  2. Create your first migration: {}",
+        "parsql migrate create <name>".cyan()
+    );
+    println!(
+        "  3. Lint & run migrations: {}",
+        "parsql migrate lint && parsql migrate run".cyan()
+    );
+    println!(
+        "  4. Inspect schema: {}",
+        "parsql schema".cyan()
+    );
+
     Ok(())
 }

@@ -1,720 +1,235 @@
-use crate::traits::{CrudOps, FromRow, SqlCommand, SqlParams, SqlQuery, UpdateParams};
-use postgres::types::FromSql;
-use std::sync::OnceLock;
-use tokio_postgres::{Client, Error, Row, Transaction};
+// `'p` is required in `where T: SqlParams<dyn ToSql + Sync + 'p>` so borrowed `<'a>` entities compile.
+#![allow(clippy::needless_lifetimes)]
 
-/// Creates and begins a new transaction.
-///
-/// This function is a wrapper around the tokio-postgres `transaction()` method.
-/// It allows starting a new database transaction for performing multiple operations atomically.
-///
-/// # Return Value
-/// * `Result<Transaction<'_>, Error>` - On success, returns the new transaction; on failure, returns Error
-///
-/// # Example
-/// ```rust,no_run
-/// # use tokio_postgres::{NoTls, Error};
-/// # use parsql::tokio_postgres::transactional;
-/// #
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// # let (mut client, connection) = tokio_postgres::connect("", NoTls).await?;
-/// # tokio::spawn(async move { connection.await; });
-/// let transaction = transactional::begin(&mut client).await?;
-///
-/// // Transaction işlemlerini gerçekleştir
-///
-/// transaction.commit().await?;
-/// # Ok(())
-/// # }
-/// ```
-pub async fn begin(client: &mut Client) -> Result<Transaction<'_>, Error> {
-    client.transaction().await
+use parsql_core::dialect::Postgres;
+use parsql_core::error::{ParsqlError, ParsqlResult};
+use parsql_core::traits::{
+    DynamicQuery, FromRow, SqlCommand, SqlInsert, SqlParams, SqlQuery, UpdateParams,
+};
+use tokio_postgres::{
+    types::{FromSql, ToSql},
+    Client, Row, Transaction,
+};
+
+use crate::__impl_tokio_pg_crud_ops;
+use crate::crud_ops::map_pg_err;
+use crate::traits::CrudOps;
+
+__impl_tokio_pg_crud_ops!(Transaction<'_>);
+
+/// Begins a new `tokio-postgres` transaction.
+pub async fn begin(client: &mut Client) -> ParsqlResult<Transaction<'_>> {
+    client.transaction().await.map_err(map_pg_err)
 }
 
 /// Inserts a record within a transaction.
-///
-/// This function executes an INSERT SQL query within the given transaction.
-/// It returns the transaction object, allowing for method chaining.
-///
-/// # Arguments
-/// * `transaction` - An active transaction
-/// * `entity` - Data object to be inserted (must implement SqlQuery and SqlParams traits)
-///
-/// # Return Value
-/// * `Result<(Transaction<'_>, u64), Error>` - On success, returns the transaction and the number of affected rows; on failure, returns Error
-///
-/// # Example
-/// ```rust,no_run
-/// # use tokio_postgres::{NoTls, Error};
-/// # use parsql::tokio_postgres::transactional;
-/// # use parsql::macros::{Insertable, SqlParams};
-/// #
-/// #[derive(Insertable, SqlParams)]
-/// #[table("users")]
-/// struct InsertUser {
-///     name: String,
-///     email: String,
-/// }
-///
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// # let (client, connection) = tokio_postgres::connect("", NoTls).await?;
-/// # tokio::spawn(async move { connection.await; });
-/// let user = InsertUser {
-///     name: "John".to_string(),
-///     email: "john@example.com".to_string(),
-/// };
-///
-/// let transaction = transactional::begin(&client).await?;
-/// let (transaction, rows_affected) = transactional::tx_insert(transaction, user).await?;
-/// transaction.commit().await?;
-/// # Ok(())
-/// # }
-/// ```
-pub async fn tx_insert<T>(
-    transaction: Transaction<'_>,
-    entity: T,
-) -> Result<(Transaction<'_>, u64), Error>
+pub async fn tx_insert<'p, T>(tx: &Transaction<'_>, entity: &'p T) -> ParsqlResult<u64>
 where
-    T: SqlQuery<T> + SqlParams + Send + Sync + 'static,
+    T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
 {
-    let sql = T::query();
-
-    static TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
-    let is_trace_enabled =
-        *TRACE_ENABLED.get_or_init(|| std::env::var("PARSQL_TRACE").unwrap_or_default() == "1");
-
-    if is_trace_enabled {
-        println!("[PARSQL-TOKIO-POSTGRES-TX] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    let result = transaction.execute(&sql, &params).await?;
-    Ok((transaction, result))
+    CrudOps::insert(tx, entity).await
 }
 
-/// Updates a record within a transaction.
-///
-/// # Arguments
-/// * `transaction` - An active transaction
-/// * `entity` - Data object containing the update information (must implement SqlQuery and UpdateParams traits)
-///
-/// # Return Value
-/// * `Result<(Transaction<'_>, bool), Error>` - On success, returns the transaction and whether any record was updated
-///
-/// # Example
-/// ```rust,no_run
-/// # use tokio_postgres::{NoTls, Error};
-/// # use parsql::tokio_postgres::transactional;
-/// # use parsql::macros::{Updateable, UpdateParams};
-/// #
-/// #[derive(Updateable, UpdateParams)]
-/// #[table("users")]
-/// #[update("name, email")]
-/// #[where_clause("id = $")]
-/// struct UpdateUser {
-///     id: i64,
-///     name: String,
-///     email: String,
-/// }
-///
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// # let (client, connection) = tokio_postgres::connect("", NoTls).await?;
-/// # tokio::spawn(async move { connection.await; });
-/// let user = UpdateUser {
-///     id: 1,
-///     name: "John Smith".to_string(),
-///     email: "john.smith@example.com".to_string(),
-/// };
-///
-/// let transaction = transactional::begin(&client).await?;
-/// let (transaction, updated) = transactional::tx_update(transaction, user).await?;
-/// transaction.commit().await?;
-/// # Ok(())
-/// # }
-/// ```
-pub async fn tx_update<T>(
-    transaction: Transaction<'_>,
-    entity: T,
-) -> Result<(Transaction<'_>, bool), Error>
+/// Executes any static SQL command within a transaction.
+pub async fn tx_exec<'p, T>(tx: &Transaction<'_>, command: &'p T) -> ParsqlResult<u64>
 where
-    T: SqlQuery<T> + UpdateParams + Send + Sync + 'static,
+    T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
 {
-    let sql = T::query();
-
-    static TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
-    let is_trace_enabled =
-        *TRACE_ENABLED.get_or_init(|| std::env::var("PARSQL_TRACE").unwrap_or_default() == "1");
-
-    if is_trace_enabled {
-        println!("[PARSQL-TOKIO-POSTGRES-TX] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    let result = transaction.execute(&sql, &params).await?;
-    Ok((transaction, result > 0))
+    CrudOps::exec(tx, command).await
 }
 
-/// Deletes a record within a transaction.
-///
-/// # Arguments
-/// * `transaction` - An active transaction
-/// * `entity` - Data object containing delete conditions (must implement SqlQuery and SqlParams traits)
-///
-/// # Return Value
-/// * `Result<(Transaction<'_>, u64), Error>` - On success, returns the transaction and number of deleted records
-///
-/// # Example
-/// ```rust,no_run
-/// # use tokio_postgres::{NoTls, Error};
-/// # use parsql::tokio_postgres::transactional;
-/// # use parsql::macros::{Deletable, SqlParams};
-/// #
-/// #[derive(Deletable, SqlParams)]
-/// #[table("users")]
-/// #[where_clause("id = $")]
-/// struct DeleteUser {
-///     id: i64,
-/// }
-///
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// # let (client, connection) = tokio_postgres::connect("", NoTls).await?;
-/// # tokio::spawn(async move { connection.await; });
-/// let user = DeleteUser { id: 1 };
-///
-/// let transaction = transactional::begin(&client).await?;
-/// let (transaction, deleted) = transactional::tx_delete(transaction, user).await?;
-/// transaction.commit().await?;
-/// # Ok(())
-/// # }
-/// ```
-pub async fn tx_delete<T>(
-    transaction: Transaction<'_>,
-    entity: T,
-) -> Result<(Transaction<'_>, u64), Error>
+/// Inserts a record with `RETURNING` within a transaction.
+pub async fn tx_insert_returning<'p, T, P>(tx: &Transaction<'_>, entity: &'p T) -> ParsqlResult<P>
 where
-    T: SqlQuery<T> + SqlParams + Send + Sync + 'static,
+    T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P: for<'a> FromSql<'a> + Send + Sync,
 {
-    let sql = T::query();
-
-    static TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
-    let is_trace_enabled =
-        *TRACE_ENABLED.get_or_init(|| std::env::var("PARSQL_TRACE").unwrap_or_default() == "1");
-
-    if is_trace_enabled {
-        println!("[PARSQL-TOKIO-POSTGRES-TX] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    let result = transaction.execute(&sql, &params).await?;
-    Ok((transaction, result))
+    CrudOps::insert_returning(tx, entity).await
 }
 
-/// Retrieves a single record within a transaction.
-///
-/// # Arguments
-/// * `transaction` - An active transaction
-/// * `params` - Data object containing query parameters (must implement SqlQuery, FromRow, and SqlParams traits)
-///
-/// # Return Value
-/// * `Result<(Transaction<'_>, T), Error>` - On success, returns the transaction and the record
-///
-/// # Example
-/// ```rust,no_run
-/// # use tokio_postgres::{NoTls, Error};
-/// # use parsql::tokio_postgres::transactional;
-/// # use parsql::macros::{Queryable, FromRow, SqlParams};
-/// #
-/// #[derive(Queryable, FromRow, SqlParams, Debug)]
-/// #[table("users")]
-/// #[where_clause("id = $")]
-/// struct GetUser {
-///     id: i64,
-///     name: String,
-///     email: String,
-/// }
-///
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// # let (client, connection) = tokio_postgres::connect("", NoTls).await?;
-/// # tokio::spawn(async move { connection.await; });
-/// let query = GetUser {
-///     id: 1,
-///     name: Default::default(),
-///     email: Default::default(),
-/// };
-///
-/// let transaction = transactional::begin(&client).await?;
-/// let (transaction, user) = transactional::tx_fetch(transaction, query).await?;
-/// transaction.commit().await?;
-/// # Ok(())
-/// # }
-/// ```
-pub async fn tx_fetch<T>(
-    transaction: Transaction<'_>,
-    params: T,
-) -> Result<(Transaction<'_>, T), Error>
+/// Inserts multiple records within a transaction.
+pub async fn tx_insert_many<'p, T>(tx: &Transaction<'_>, entities: &'p [T]) -> ParsqlResult<u64>
 where
-    T: SqlQuery<T> + FromRow + SqlParams + Send + Sync + 'static,
+    T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
 {
-    let sql = T::query();
-
-    static TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
-    let is_trace_enabled =
-        *TRACE_ENABLED.get_or_init(|| std::env::var("PARSQL_TRACE").unwrap_or_default() == "1");
-
-    if is_trace_enabled {
-        println!("[PARSQL-TOKIO-POSTGRES-TX] Execute SQL: {}", sql);
-    }
-
-    let query_params = params.params();
-    let row = transaction.query_one(&sql, &query_params).await?;
-    let result = T::from_row(&row)?;
-    Ok((transaction, result))
+    CrudOps::insert_many(tx, entities).await
 }
 
-/// Retrieves multiple records within a transaction.
-///
-/// # Arguments
-/// * `transaction` - An active transaction
-/// * `params` - Data object containing query parameters (must implement SqlQuery, FromRow, and SqlParams traits)
-///
-/// # Return Value
-/// * `Result<(Transaction<'_>, Vec<T>), Error>` - On success, returns the transaction and a vector of records
-///
-/// # Example
-/// ```rust,no_run
-/// # use tokio_postgres::{NoTls, Error};
-/// # use parsql::tokio_postgres::transactional;
-/// # use parsql::macros::{Queryable, FromRow, SqlParams};
-/// #
-/// #[derive(Queryable, FromRow, SqlParams, Debug)]
-/// #[table("users")]
-/// #[where_clause("state = $")]
-/// struct GetActiveUsers {
-///     id: i64,
-///     name: String,
-///     email: String,
-///     state: i16,
-/// }
-///
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// # let (client, connection) = tokio_postgres::connect("", NoTls).await?;
-/// # tokio::spawn(async move { connection.await; });
-/// let query = GetActiveUsers {
-///     id: 0,
-///     name: Default::default(),
-///     email: Default::default(),
-///     state: 1, // active users
-/// };
-///
-/// let transaction = transactional::begin(&client).await?;
-/// let (transaction, users) = transactional::tx_fetch_all(transaction, query).await?;
-/// transaction.commit().await?;
-/// # Ok(())
-/// # }
-/// ```
-pub async fn tx_fetch_all<T>(
-    transaction: Transaction<'_>,
-    params: T,
-) -> Result<(Transaction<'_>, Vec<T>), Error>
+/// Updates records within a transaction.
+pub async fn tx_update<'p, T>(tx: &Transaction<'_>, entity: &'p T) -> ParsqlResult<u64>
 where
-    T: SqlQuery<T> + FromRow + SqlParams + Send + Sync + 'static,
+    T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
 {
-    let sql = T::query();
-
-    static TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
-    let is_trace_enabled =
-        *TRACE_ENABLED.get_or_init(|| std::env::var("PARSQL_TRACE").unwrap_or_default() == "1");
-
-    if is_trace_enabled {
-        println!("[PARSQL-TOKIO-POSTGRES-TX] Execute SQL: {}", sql);
-    }
-
-    let query_params = params.params();
-    let rows = transaction.query(&sql, &query_params).await?;
-
-    let mut results = Vec::with_capacity(rows.len());
-    for row in rows {
-        results.push(T::from_row(&row)?);
-    }
-
-    Ok((transaction, results))
+    CrudOps::update(tx, entity).await
 }
 
-/// Retrieves a single record within a transaction.
-///
-/// # Deprecated
-/// This function has been renamed to `tx_fetch`. Please use `tx_fetch` instead.
-///
-/// # Arguments
-/// * `transaction` - An active transaction
-/// * `params` - Data object containing query parameters (must implement SqlQuery, FromRow, and SqlParams traits)
-///
-/// # Return Value
-/// * `Result<(Transaction<'_>, T), Error>` - On success, returns the transaction and the record
-#[deprecated(
-    since = "0.2.0",
-    note = "Renamed to `tx_fetch`. Please use `tx_fetch` function instead."
-)]
-pub async fn tx_get<T>(
-    transaction: Transaction<'_>,
-    params: T,
-) -> Result<(Transaction<'_>, T), Error>
+/// Updates records with `RETURNING` within a transaction, returning [`ParsqlError::NotFound`] when
+/// zero rows matched.
+pub async fn tx_update_returning<'p, T>(
+    tx: &Transaction<'_>,
+    entity: &'p T,
+) -> ParsqlResult<T::Result>
 where
-    T: SqlQuery<T> + FromRow + SqlParams + Send + Sync + 'static,
+    T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+    T::Result: FromRow<Row, Error = ParsqlError> + Send,
 {
-    tx_fetch(transaction, params).await
+    CrudOps::update_returning(tx, entity).await
 }
 
-/// Retrieves multiple records within a transaction.
-///
-/// # Deprecated
-/// This function has been renamed to `tx_fetch_all`. Please use `tx_fetch_all` instead.
-///
-/// # Arguments
-/// * `transaction` - An active transaction
-/// * `params` - Data object containing query parameters (must implement SqlQuery, FromRow, and SqlParams traits)
-///
-/// # Return Value
-/// * `Result<(Transaction<'_>, Vec<T>), Error>` - On success, returns the transaction and a vector of records
-#[deprecated(
-    since = "0.2.0",
-    note = "Renamed to `tx_fetch_all`. Please use `tx_fetch_all` function instead."
-)]
-pub async fn tx_get_all<T>(
-    transaction: Transaction<'_>,
-    params: T,
-) -> Result<(Transaction<'_>, Vec<T>), Error>
+/// Updates records with `RETURNING` within a transaction (`Ok(None)` when zero rows matched).
+pub async fn tx_update_returning_opt<'p, T>(
+    tx: &Transaction<'_>,
+    entity: &'p T,
+) -> ParsqlResult<Option<T::Result>>
 where
-    T: SqlQuery<T> + FromRow + SqlParams + Send + Sync + 'static,
+    T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+    T::Result: FromRow<Row, Error = ParsqlError> + Send,
 {
-    tx_fetch_all(transaction, params).await
+    CrudOps::update_returning_opt(tx, entity).await
 }
 
-/// Implementation of the CrudOps trait for Transactions
-///
-/// This implementation allows using the `CrudOps` trait methods directly on
-/// `Transaction<'a>` objects, similar to how they are used on `Client` objects.
-/// This provides a consistent API for both regular client operations and transaction operations.
-///
-/// # Examples
-///
-/// ```rust,no_run
-/// # use tokio_postgres::{NoTls, Error};
-/// # use parsql::tokio_postgres::{CrudOps};
-/// # use parsql::macros::{Insertable, SqlParams};
-/// #
-/// # #[derive(Insertable, SqlParams)]
-/// # #[table("users")]
-/// # struct InsertUser {
-/// #     name: String,
-/// #     email: String,
-/// # }
-/// #
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// # let (mut client, connection) = tokio_postgres::connect("", NoTls).await?;
-/// # tokio::spawn(async move { connection.await; });
-/// let transaction = client.transaction().await?;
-///
-/// // Using CrudOps trait method directly on transaction
-/// let user = InsertUser {
-///     name: "John".to_string(),
-///     email: "john@example.com".to_string(),
-/// };
-///
-/// let rows_affected = transaction.insert(user).await?;
-/// println!("Rows affected: {}", rows_affected);
-///
-/// transaction.commit().await?;
-/// # Ok(())
-/// # }
-/// ```
-#[async_trait::async_trait]
-impl<'a> CrudOps for Transaction<'a> {
-    async fn insert<T, P: for<'b> FromSql<'b> + Send + Sync>(&self, entity: T) -> Result<P, Error>
-    where
-        T: SqlCommand + SqlParams + Send + Sync + 'static,
-    {
-        insert(self, entity).await
-    }
-
-    async fn update<T>(&self, entity: T) -> Result<bool, Error>
-    where
-        T: SqlCommand + UpdateParams + Send + Sync + 'static,
-    {
-        update(self, entity).await
-    }
-
-    async fn delete<T>(&self, entity: T) -> Result<u64, Error>
-    where
-        T: SqlCommand + SqlParams + Send + Sync + 'static,
-    {
-        delete(self, entity).await
-    }
-
-    async fn fetch<P, R>(&self, params: P) -> Result<R, Error>
-    where
-        P: SqlQuery<R> + SqlParams + Send + Sync + 'static,
-        R: FromRow + Send + Sync + 'static,
-    {
-        fetch(self, params).await
-    }
-
-    async fn fetch_all<P, R>(&self, params: P) -> Result<Vec<R>, Error>
-    where
-        P: SqlQuery<R> + SqlParams + Send + Sync + 'static,
-        R: FromRow + Send + Sync + 'static,
-    {
-        fetch_all(self, params).await
-    }
-
-    async fn select<T, F, R>(&self, entity: T, to_model: F) -> Result<R, Error>
-    where
-        T: SqlQuery<T> + SqlParams + Send + Sync + 'static,
-        F: Fn(&Row) -> Result<R, Error> + Send + Sync + 'static,
-        R: Send + 'static,
-    {
-        select(self, entity, to_model).await
-    }
-
-    async fn select_all<T, F, R>(&self, entity: T, to_model: F) -> Result<Vec<R>, Error>
-    where
-        T: SqlQuery<T> + SqlParams + Send + Sync + 'static,
-        F: Fn(&Row) -> R + Send + Sync + 'static,
-        R: Send + 'static,
-    {
-        select_all(self, entity, to_model).await
-    }
-}
-
-/// # insert
-///
-/// Inserts a new record into the database within a transaction.
-///
-/// ## Parameters
-/// - `transaction`: Transaction object
-/// - `entity`: Data object to be inserted (must implement SqlCommand and SqlParams traits)
-///
-/// ## Return Value
-/// - `Result<P, Error>`: On success, returns the generated primary key; on failure, returns Error
-pub async fn insert<T, P: for<'a> FromSql<'a> + Send + Sync>(
-    transaction: &Transaction<'_>,
-    entity: T,
-) -> Result<P, Error>
+/// Updates records within a transaction, returning [`ParsqlError::Conflict`] when zero rows matched.
+pub async fn tx_update_optimistic<'p, T>(tx: &Transaction<'_>, entity: &'p T) -> ParsqlResult<()>
 where
-    T: SqlCommand + SqlParams + Send + Sync + 'static,
+    T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
 {
-    let sql = T::query();
-
-    static TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
-    let is_trace_enabled =
-        *TRACE_ENABLED.get_or_init(|| std::env::var("PARSQL_TRACE").unwrap_or_default() == "1");
-
-    if is_trace_enabled {
-        println!("[PARSQL-TOKIO-POSTGRES] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    let row = transaction.query_one(&sql, &params).await?;
-    row.try_get::<_, P>(0)
+    CrudOps::update_optimistic(tx, entity).await
 }
 
-/// # update
-///
-/// Updates an existing record in the database within a transaction.
-///
-/// ## Parameters
-/// - `transaction`: Transaction object
-/// - `entity`: Data object containing update information (must implement SqlCommand and UpdateParams traits)
-///
-/// ## Return Value
-/// - `Result<bool, Error>`: On success, returns true if updated; on failure, returns Error
-pub async fn update<T>(transaction: &Transaction<'_>, entity: T) -> Result<bool, Error>
+/// Deletes records within a transaction.
+pub async fn tx_delete<'p, T>(tx: &Transaction<'_>, entity: &'p T) -> ParsqlResult<u64>
 where
-    T: SqlCommand + UpdateParams + Send + Sync + 'static,
+    T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
 {
-    let sql = T::query();
-
-    static TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
-    let is_trace_enabled =
-        *TRACE_ENABLED.get_or_init(|| std::env::var("PARSQL_TRACE").unwrap_or_default() == "1");
-
-    if is_trace_enabled {
-        println!("[PARSQL-TOKIO-POSTGRES] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    let result = transaction.execute(&sql, &params).await?;
-    Ok(result > 0)
+    CrudOps::delete(tx, entity).await
 }
 
-/// # delete
-///
-/// Deletes a record from the database within a transaction.
-///
-/// ## Parameters
-/// - `transaction`: Transaction object
-/// - `entity`: Data object containing delete conditions (must implement SqlCommand and SqlParams traits)
-///
-/// ## Return Value
-/// - `Result<u64, Error>`: On success, returns the number of deleted records; on failure, returns Error
-pub async fn delete<T>(transaction: &Transaction<'_>, entity: T) -> Result<u64, Error>
+/// Fetches a single record within a transaction.
+pub async fn tx_fetch<'p, P>(tx: &Transaction<'_>, params: &'p P) -> ParsqlResult<P::Result>
 where
-    T: SqlCommand + SqlParams + Send + Sync + 'static,
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: FromRow<Row, Error = ParsqlError> + Send,
 {
-    let sql = T::query();
-
-    static TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
-    let is_trace_enabled =
-        *TRACE_ENABLED.get_or_init(|| std::env::var("PARSQL_TRACE").unwrap_or_default() == "1");
-
-    if is_trace_enabled {
-        println!("[PARSQL-TOKIO-POSTGRES] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    transaction.execute(&sql, &params).await
+    CrudOps::fetch(tx, params).await
 }
 
-/// # fetch
-///
-/// Retrieves a single record from the database within a transaction.
-///
-/// ## Parameters
-/// - `transaction`: Transaction object
-/// - `params`: Query parameters (must implement SqlQuery and SqlParams traits)
-///
-/// ## Return Value
-/// - `Result<R, Error>`: On success, returns the retrieved record; on failure, returns Error
-pub async fn fetch<P, R>(transaction: &Transaction<'_>, params: P) -> Result<R, Error>
+/// Fetches an optional single record within a transaction.
+pub async fn tx_fetch_optional<'p, P>(
+    tx: &Transaction<'_>,
+    params: &'p P,
+) -> ParsqlResult<Option<P::Result>>
 where
-    P: SqlQuery<R> + SqlParams + Send + Sync + 'static,
-    R: FromRow + Send + Sync + 'static,
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: FromRow<Row, Error = ParsqlError> + Send,
 {
-    let sql = P::query();
-
-    static TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
-    let is_trace_enabled =
-        *TRACE_ENABLED.get_or_init(|| std::env::var("PARSQL_TRACE").unwrap_or_default() == "1");
-
-    if is_trace_enabled {
-        println!("[PARSQL-TOKIO-POSTGRES] Execute SQL: {}", sql);
-    }
-
-    let query_params = params.params();
-    let row = transaction.query_one(&sql, &query_params).await?;
-    R::from_row(&row)
+    CrudOps::fetch_optional(tx, params).await
 }
 
-/// # fetch_all
-///
-/// Retrieves multiple records from the database within a transaction.
-///
-/// ## Parameters
-/// - `transaction`: Transaction object
-/// - `params`: Query parameters (must implement SqlQuery and SqlParams traits)
-///
-/// ## Return Value
-/// - `Result<Vec<R>, Error>`: On success, returns a vector of records; on failure, returns Error
-pub async fn fetch_all<P, R>(transaction: &Transaction<'_>, params: P) -> Result<Vec<R>, Error>
+/// Alias for [`tx_fetch_optional`], matching [`tx_fetch_scalar_opt`].
+pub async fn tx_fetch_one_opt<'p, P>(
+    tx: &Transaction<'_>,
+    params: &'p P,
+) -> ParsqlResult<Option<P::Result>>
 where
-    P: SqlQuery<R> + SqlParams + Send + Sync + 'static,
-    R: FromRow + Send + Sync + 'static,
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: FromRow<Row, Error = ParsqlError> + Send,
 {
-    let sql = P::query();
-
-    static TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
-    let is_trace_enabled =
-        *TRACE_ENABLED.get_or_init(|| std::env::var("PARSQL_TRACE").unwrap_or_default() == "1");
-
-    if is_trace_enabled {
-        println!("[PARSQL-TOKIO-POSTGRES] Execute SQL: {}", sql);
-    }
-
-    let query_params = params.params();
-    let rows = transaction.query(&sql, &query_params).await?;
-
-    let mut results = Vec::with_capacity(rows.len());
-    for row in rows {
-        results.push(R::from_row(&row)?);
-    }
-
-    Ok(results)
+    CrudOps::fetch_one_opt(tx, params).await
 }
 
-/// # select
-///
-/// Retrieves a single record from the database within a transaction using a custom transformation function.
-///
-/// ## Parameters
-/// - `transaction`: Transaction object
-/// - `entity`: Query parameter object (must implement SqlQuery and SqlParams traits)
-/// - `to_model`: Function to convert a Row object to the target object type
-///
-/// ## Return Value
-/// - `Result<R, Error>`: On success, returns the transformed object; on failure, returns Error
-pub async fn select<T, F, R>(
-    transaction: &Transaction<'_>,
-    entity: T,
+/// Fetches all matching records within a transaction.
+pub async fn tx_fetch_all<'p, P>(
+    tx: &Transaction<'_>,
+    params: &'p P,
+) -> ParsqlResult<Vec<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: FromRow<Row, Error = ParsqlError> + Send,
+{
+    CrudOps::fetch_all(tx, params).await
+}
+
+/// Fetches a scalar value from the first column of the first row within a transaction.
+pub async fn tx_fetch_scalar<'p, P>(
+    tx: &Transaction<'_>,
+    params: &'p P,
+) -> ParsqlResult<P::Result>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: for<'a> FromSql<'a> + Send,
+{
+    CrudOps::fetch_scalar(tx, params).await
+}
+
+/// Fetches an optional scalar value within a transaction (`Ok(None)` if no row matched).
+pub async fn tx_fetch_scalar_opt<'p, P>(
+    tx: &Transaction<'_>,
+    params: &'p P,
+) -> ParsqlResult<Option<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: for<'a> FromSql<'a> + Send,
+{
+    CrudOps::fetch_scalar_opt(tx, params).await
+}
+
+/// Returns `true` if a static query yields at least one row within a transaction.
+pub async fn tx_fetch_exists<'p, P>(tx: &Transaction<'_>, params: &'p P) -> ParsqlResult<bool>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+{
+    CrudOps::fetch_exists(tx, params).await
+}
+
+/// Executes a dynamic [`DynamicQuery`] within a transaction.
+pub async fn tx_filter<'p, Q>(tx: &Transaction<'_>, query: &'p Q) -> ParsqlResult<Vec<Q::Result>>
+where
+    Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
+    Q::Result: FromRow<Row, Error = ParsqlError> + Send,
+{
+    CrudOps::filter(tx, query).await
+}
+
+/// Executes a `SELECT COUNT(*)` query derived from [`DynamicQuery`] within a transaction.
+pub async fn tx_count<'p, Q>(tx: &Transaction<'_>, query: &'p Q) -> ParsqlResult<i64>
+where
+    Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
+{
+    CrudOps::count(tx, query).await
+}
+
+/// Executes a `SELECT 1 ... LIMIT 1` existence check derived from [`DynamicQuery`] within a transaction.
+pub async fn tx_exists<'p, Q>(tx: &Transaction<'_>, query: &'p Q) -> ParsqlResult<bool>
+where
+    Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
+{
+    CrudOps::exists(tx, query).await
+}
+
+/// Executes a static query and maps a single row within a transaction.
+pub async fn tx_select<'p, P, F, R>(
+    tx: &Transaction<'_>,
+    params: &'p P,
     to_model: F,
-) -> Result<R, Error>
+) -> ParsqlResult<R>
 where
-    T: SqlQuery<T> + SqlParams + Send + Sync + 'static,
-    F: Fn(&Row) -> Result<R, Error> + Send + Sync + 'static,
-    R: Send + 'static,
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    F: FnMut(&Row) -> ParsqlResult<R> + Send,
+    R: Send,
 {
-    let sql = T::query();
-
-    static TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
-    let is_trace_enabled =
-        *TRACE_ENABLED.get_or_init(|| std::env::var("PARSQL_TRACE").unwrap_or_default() == "1");
-
-    if is_trace_enabled {
-        println!("[PARSQL-TOKIO-POSTGRES] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    let row = transaction.query_one(&sql, &params).await?;
-    to_model(&row)
+    CrudOps::select(tx, params, to_model).await
 }
 
-/// # select_all
-///
-/// Retrieves multiple records from the database within a transaction using a custom transformation function.
-///
-/// ## Parameters
-/// - `transaction`: Transaction object
-/// - `entity`: Query parameter object (must implement SqlQuery and SqlParams traits)
-/// - `to_model`: Function to convert a Row object to the target object type
-///
-/// ## Return Value
-/// - `Result<Vec<R>, Error>`: On success, returns a vector of transformed objects; on failure, returns Error
-pub async fn select_all<T, F, R>(
-    transaction: &Transaction<'_>,
-    entity: T,
+/// Executes a static query and maps all rows within a transaction.
+pub async fn tx_select_all<'p, P, F, R>(
+    tx: &Transaction<'_>,
+    params: &'p P,
     to_model: F,
-) -> Result<Vec<R>, Error>
+) -> ParsqlResult<Vec<R>>
 where
-    T: SqlQuery<T> + SqlParams + Send + Sync + 'static,
-    F: Fn(&Row) -> R + Send + Sync + 'static,
-    R: Send + 'static,
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    F: FnMut(&Row) -> ParsqlResult<R> + Send,
+    R: Send,
 {
-    let sql = T::query();
-
-    static TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
-    let is_trace_enabled =
-        *TRACE_ENABLED.get_or_init(|| std::env::var("PARSQL_TRACE").unwrap_or_default() == "1");
-
-    if is_trace_enabled {
-        println!("[PARSQL-TOKIO-POSTGRES] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    let rows = transaction.query(&sql, &params).await?;
-
-    let mut results = Vec::with_capacity(rows.len());
-    for row in rows {
-        results.push(to_model(&row));
-    }
-
-    Ok(results)
+    CrudOps::select_all(tx, params, to_model).await
 }

@@ -1,5 +1,6 @@
 [package]
 name = "tokio-postgres-example"
+publish = false
 authors.workspace = true
 description.workspace = true
 edition.workspace = true

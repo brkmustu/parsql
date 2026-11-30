@@ -1,184 +1,143 @@
-use postgres;
+// `'p` is required in `where T: SqlParams<dyn ToSql + Sync + 'p>` so borrowed `<'a>` entities compile.
+#![allow(clippy::needless_lifetimes)]
+
+pub use parsql_core::dialect::Postgres;
+pub use parsql_core::error::{DbErrorKind, ParsqlError, ParsqlResult, Result};
+pub use parsql_core::traits::{
+    DynamicQuery, FromRow, ParamBatch, ParamRefs, Params, SqlCommand, SqlInsert, SqlParams,
+    SqlQuery, UpdateParams,
+};
 use postgres::{
     types::{FromSql, ToSql},
-    Error, Row,
+    Row,
 };
 
-/// SQL sorguları oluşturmak için trait (SELECT işlemleri için).
-/// Bu trait, `Queryable` derive makrosu tarafından uygulanır.
-pub trait SqlQuery<R> {
-    /// SQL sorgu string'ini döndürür.
-    fn query() -> String;
-}
-
-/// SQL komutları oluşturmak için trait (INSERT/UPDATE/DELETE işlemleri için).
-/// Bu trait, `Insertable`, `Updateable` ve `Deletable` derive makroları tarafından uygulanır.
-pub trait SqlCommand {
-    /// SQL komut string'ini döndürür.
-    fn query() -> String;
-}
-
-/// SQL parametreleri sağlamak için trait.
-/// Bu trait, `SqlParams` derive makrosu tarafından uygulanır.
-pub trait SqlParams {
-    /// SQL parametrelerinin referanslarını içeren bir vektör döndürür.
-    fn params(&self) -> Vec<&(dyn ToSql + Sync)>;
-}
-
-/// UPDATE işlemleri için parametre sağlamak üzere trait.
-/// Bu trait, `UpdateParams` derive makrosu tarafından uygulanır.
-pub trait UpdateParams {
-    /// UPDATE işlemleri için SQL parametrelerinin referanslarını içeren bir vektör döndürür.
-    fn params(&self) -> Vec<&(dyn ToSql + Sync)>;
-}
-
-/// Veritabanı satırlarını Rust struct'larına dönüştürmek için trait.
-/// Bu trait, `FromRow` derive makrosu tarafından uygulanır.
-pub trait FromRow {
-    /// Bir veritabanı satırını Rust struct'ına dönüştürür.
-    ///
-    /// # Argümanlar
-    /// * `row` - Veritabanı satırına referans
-    ///
-    /// # Dönüş Değeri
-    /// * `Result<Self, Error>` - Dönüştürülmüş struct veya hata
-    fn from_row(row: &Row) -> Result<Self, Error>
-    where
-        Self: Sized;
-}
-
-/// CrudOps trait defines the CRUD (Create, Read, Update, Delete) operations
-/// that can be performed on a PostgreSQL database.
-///
-/// This trait is implemented for the `postgres::Client` struct, allowing
-/// CRUD operations to be called as extension methods on a client.
-///
-/// # Example
-///
-/// ```rust,no_run
-/// use postgres::{Client, NoTls, Error};
-/// use parsql::postgres::CrudOps;
-/// use parsql::macros::{Insertable, SqlParams, Queryable, FromRow};
-///
-/// #[derive(Insertable, SqlParams)]
-/// #[table("users")]
-/// struct InsertUser {
-///     name: String,
-///     email: String,
-/// }
-///
-/// #[derive(Queryable, FromRow, SqlParams)]
-/// #[table("users")]
-/// #[where_clause("id = $")]
-/// struct GetUser {
-///     id: i32,
-///     name: String,
-///     email: String,
-/// }
-///
-/// fn main() -> Result<(), Error> {
-///     let mut client = Client::connect(
-///         "host=localhost user=postgres dbname=test",
-///         NoTls,
-///     )?;
-///    
-///     // Extension method for insert
-///     let insert_user = InsertUser {
-///         name: "John".to_string(),
-///         email: "john@example.com".to_string(),
-///     };
-///     let rows_affected = client.insert(insert_user)?;
-///    
-///     // Extension method for get
-///     let get_user = GetUser {
-///         id: 1,
-///         name: String::new(),
-///         email: String::new(),
-///     };
-///     let user = client.fetch(&get_user)?;
-///    
-///     println!("User: {:?}", user);
-///     Ok(())
-/// }
-/// ```
+/// Synchronous CRUD operations on a PostgreSQL client or transaction.
 pub trait CrudOps {
-    /// Inserts a new record into the PostgreSQL database.
-    ///
-    /// # Arguments
-    /// * `entity` - Data object to be inserted (must implement SqlCommand and SqlParams traits)
-    ///
-    /// # Returns
-    /// * `Result<P, Error>` - On success, returns the inserted ID or return value; on failure, returns Error
-    fn insert<T: SqlCommand + SqlParams, P: for<'a> FromSql<'a> + Send + Sync>(
-        &mut self,
-        entity: T,
-    ) -> Result<P, Error>;
-
-    /// Updates records in the PostgreSQL database.
-    ///
-    /// # Arguments
-    /// * `entity` - Data object containing the update information (must implement SqlCommand and UpdateParams traits)
-    ///
-    /// # Returns
-    /// * `Result<u64, Error>` - On success, returns the number of updated records; on failure, returns Error
-    fn update<T: SqlCommand + UpdateParams>(&mut self, entity: T) -> Result<u64, Error>;
-
-    /// Deletes records from the PostgreSQL database.
-    ///
-    /// # Arguments
-    /// * `entity` - Data object containing delete conditions (must implement SqlCommand and SqlParams traits)
-    ///
-    /// # Returns
-    /// * `Result<u64, Error>` - On success, returns the number of deleted records; on failure, returns Error
-    fn delete<T: SqlCommand + SqlParams>(&mut self, entity: T) -> Result<u64, Error>;
-
-    /// Retrieves a single record from the PostgreSQL database.
-    ///
-    /// # Arguments
-    /// * `params` - Data object containing query parameters (must implement SqlQuery and SqlParams traits)
-    ///
-    /// # Returns
-    /// * `Result<R, Error>` - On success, returns the retrieved record; on failure, returns Error
-    fn fetch<P, R>(&mut self, params: &P) -> Result<R, Error>
+    /// Inserts a record and returns the number of affected rows.
+    fn insert<'p, T>(&mut self, entity: &'p T) -> ParsqlResult<u64>
     where
-        P: SqlQuery<R> + SqlParams,
-        R: FromRow;
+        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p>;
 
-    /// Retrieves multiple records from the PostgreSQL database.
-    ///
-    /// # Arguments
-    /// * `params` - Data object containing query parameters (must implement SqlQuery and SqlParams traits)
-    ///
-    /// # Returns
-    /// * `Result<Vec<R>, Error>` - On success, returns a vector of records; on failure, returns Error
-    fn fetch_all<P, R>(&mut self, params: &P) -> Result<Vec<R>, Error>
+    /// Inserts a record with `RETURNING` and decodes the first returned column.
+    fn insert_returning<'p, T, P>(&mut self, entity: &'p T) -> ParsqlResult<P>
     where
-        P: SqlQuery<R> + SqlParams,
-        R: FromRow;
+        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P: for<'a> FromSql<'a> + Send + Sync;
 
-    /// Executes a custom query and transforms the result using the provided function.
-    ///
-    /// # Arguments
-    /// * `entity` - Data object containing query parameters (must implement SqlQuery and SqlParams traits)
-    /// * `to_model` - Function to transform the database row into the desired type
-    ///
-    /// # Returns
-    /// * `Result<R, Error>` - On success, returns the transformed result; on failure, returns Error
-    fn select<T, F, R>(&mut self, entity: &T, to_model: F) -> Result<R, Error>
+    /// Inserts multiple records in chunked multi-row `INSERT` batches.
+    fn insert_many<'p, T>(&mut self, entities: &'p [T]) -> ParsqlResult<u64>
     where
-        T: SqlQuery<T> + SqlParams,
-        F: FnOnce(&Row) -> Result<R, Error>;
+        T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p>;
 
-    /// Executes a custom query and transforms all results using the provided function.
-    ///
-    /// # Arguments
-    /// * `entity` - Data object containing query parameters (must implement SqlQuery and SqlParams traits)
-    /// * `to_model` - Function to transform database rows into the desired type
-    ///
-    /// # Returns
-    /// * `Result<Vec<R>, Error>` - On success, returns a vector of transformed results; on failure, returns Error
-    fn select_all<T, F, R>(&mut self, entity: &T, to_model: F) -> Result<Vec<R>, Error>
+    /// Updates records and returns the number of affected rows.
+    fn update<'p, T>(&mut self, entity: &'p T) -> ParsqlResult<u64>
     where
-        T: SqlQuery<T> + SqlParams,
-        F: FnMut(&Row) -> Result<R, Error>;
+        T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p>;
+
+    /// Updates records with `RETURNING` and decodes the returned row, returning
+    /// [`ParsqlError::NotFound`] if zero rows matched.
+    fn update_returning<'p, T>(&mut self, entity: &'p T) -> ParsqlResult<T::Result>
+    where
+        T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p>,
+        T::Result: FromRow<Row, Error = ParsqlError>;
+
+    /// Updates records with `RETURNING` and decodes an optional returned row (`Ok(None)` if zero
+    /// rows matched).
+    fn update_returning_opt<'p, T>(&mut self, entity: &'p T) -> ParsqlResult<Option<T::Result>>
+    where
+        T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p>,
+        T::Result: FromRow<Row, Error = ParsqlError>;
+
+    /// Updates records and returns [`ParsqlError::Conflict`] when zero rows matched (optimistic lock).
+    fn update_optimistic<'p, T>(&mut self, entity: &'p T) -> ParsqlResult<()>
+    where
+        T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p>,
+    {
+        let affected = self.update(entity)?;
+        ParsqlError::require_affected(
+            affected,
+            "optimistic lock conflict: row version mismatch or row not found",
+        )
+    }
+
+    /// Deletes records and returns the number of affected rows.
+    fn delete<'p, T>(&mut self, entity: &'p T) -> ParsqlResult<u64>
+    where
+        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p>;
+
+    /// Executes any static SQL command (`sql_exec!`, `INSERT`, `UPDATE`, `DELETE`) and returns
+    /// the number of affected rows.
+    fn exec<'p, T>(&mut self, command: &'p T) -> ParsqlResult<u64>
+    where
+        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p>;
+
+    /// Fetches a single record, returning [`ParsqlError::NotFound`] if none matched.
+    fn fetch<'p, P>(&mut self, params: &'p P) -> ParsqlResult<P::Result>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P::Result: FromRow<Row, Error = ParsqlError>;
+
+    /// Fetches an optional single record (`Ok(None)` if no row matched).
+    fn fetch_optional<'p, P>(&mut self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P::Result: FromRow<Row, Error = ParsqlError>;
+
+    /// Alias for [`CrudOps::fetch_optional`], matching [`CrudOps::fetch_scalar_opt`].
+    fn fetch_one_opt<'p, P>(&mut self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P::Result: FromRow<Row, Error = ParsqlError>;
+
+    /// Fetches all matching records.
+    fn fetch_all<'p, P>(&mut self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P::Result: FromRow<Row, Error = ParsqlError>;
+
+    /// Executes a static query and decodes the first column of the first row as `P::Result`.
+    fn fetch_scalar<'p, P>(&mut self, params: &'p P) -> ParsqlResult<P::Result>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P::Result: for<'a> FromSql<'a>;
+
+    /// Executes a static query and decodes an optional scalar (`Ok(None)` if no row matched).
+    fn fetch_scalar_opt<'p, P>(&mut self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P::Result: for<'a> FromSql<'a>;
+
+    /// Executes a static query and returns `true` if at least one row matched.
+    fn fetch_exists<'p, P>(&mut self, params: &'p P) -> ParsqlResult<bool>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>;
+
+    /// Executes a runtime dynamic [`DynamicQuery`] (`#[derive(Filterable)]`).
+    fn filter<'p, Q>(&mut self, query: &'p Q) -> ParsqlResult<Vec<Q::Result>>
+    where
+        Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p>,
+        Q::Result: FromRow<Row, Error = ParsqlError>;
+
+    /// Executes a `SELECT COUNT(*)` query derived from [`DynamicQuery`] (ignoring sort/pagination).
+    fn count<'p, Q>(&mut self, query: &'p Q) -> ParsqlResult<i64>
+    where
+        Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p>;
+
+    /// Executes a `SELECT 1 ... LIMIT 1` existence check derived from [`DynamicQuery`].
+    fn exists<'p, Q>(&mut self, query: &'p Q) -> ParsqlResult<bool>
+    where
+        Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p>;
+
+    /// Executes a static query and maps a single row with `to_model`.
+    fn select<'p, P, F, R>(&mut self, params: &'p P, to_model: F) -> ParsqlResult<R>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        F: FnMut(&Row) -> ParsqlResult<R>;
+
+    /// Executes a static query and maps all rows with `to_model`.
+    fn select_all<'p, P, F, R>(&mut self, params: &'p P, to_model: F) -> ParsqlResult<Vec<R>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        F: FnMut(&Row) -> ParsqlResult<R>;
 }

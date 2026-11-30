@@ -1,97 +1,73 @@
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{parse_macro_input, Data, DeriveInput, Fields};
+use syn::{parse_macro_input, DeriveInput};
 
-use crate::{
-    extract_fields_from_where_clause, log_message, number_where_clause_params, query_builder,
-    SqlParamCounter,
+use crate::ident::{
+    collect_field_infos, generate_params_trait_impl, get_single_lit_str_attr, FieldInfo,
 };
+use crate::tokenizer::{tokenize_clause, ParamRegistry};
 
-pub(crate) fn derive_sql_params_impl(input: TokenStream) -> TokenStream {
+pub(crate) fn derive_sql_params_sqlite_impl(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
+    match expand_sql_params(&input, true) {
+        Ok(ts) => ts.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+pub(crate) fn derive_sql_params_postgres_impl(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match expand_sql_params(&input, false) {
+        Ok(ts) => ts.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+fn expand_sql_params(
+    input: &DeriveInput,
+    is_sqlite: bool,
+) -> syn::Result<proc_macro2::TokenStream> {
     let struct_name = &input.ident;
+    let fields = collect_field_infos(input)?;
+    let field_names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
 
-    // Get the optional where_clause attribute
-    let where_clause = input
-        .attrs
-        .iter()
-        .find(|attr| attr.path().is_ident("where_clause"))
-        .map(|attr| {
-            attr.parse_args::<syn::LitStr>()
-                .expect("Expected a string literal for where_clause")
-                .value()
-        });
+    let where_clause = get_single_lit_str_attr(&input.attrs, "where_clause")?;
+    let having_clause = get_single_lit_str_attr(&input.attrs, "having")?;
 
-    // HAVING cümlesi için de parametreleri kontrol et
-    let having_clause = input
-        .attrs
-        .iter()
-        .find(|attr| attr.path().is_ident("having"))
-        .map(|attr| {
-            attr.parse_args::<syn::LitStr>()
-                .expect("Expected a string literal for having")
-                .value()
-        });
-
-    let fields = if let Data::Struct(data) = &input.data {
-        if let Fields::Named(fields) = &data.fields {
-            fields
-                .named
-                .iter()
-                .map(|f| f.ident.as_ref().unwrap().to_string())
-                .collect::<Vec<_>>()
-        } else {
-            panic!("SqlParams can only be derived for structs with named fields");
-        }
-    } else {
-        panic!("SqlParams can only be derived for structs");
-    };
-
-    // where_clause ve having_clause'daki parametreleri belirle
-    let mut param_fields = Vec::new();
-
-    // WHERE cümlesindeki alan adlarını bulma
-    if let Some(clause) = &where_clause {
-        // Boş where_clause durumunu kontrol et
-        if !clause.trim().is_empty() && clause != "1=1" {
-            let where_fields: Vec<_> = fields
-                .iter()
-                .filter(|&f| clause.contains(f))
-                .cloned()
-                .collect();
-            param_fields.extend(where_fields);
-        }
-        // Boş where_clause veya "1=1" durumunda parametre ekleme
-    }
-
-    // HAVING cümlesindeki alan adlarını bulma
-    if let Some(clause) = &having_clause {
-        let having_fields: Vec<_> = fields
-            .iter()
-            .filter(|&f| clause.contains(f))
-            .cloned()
-            .collect();
-        param_fields.extend(having_fields);
-    }
-
-    // where_clause yok veya boş değilse ve parametre bulunamadıysa tüm alanları kullan
-    // Ancak where_clause boşsa veya "1=1" ise parametre kullanma
-    if param_fields.is_empty() && where_clause.is_none() {
-        param_fields = fields;
-    }
-
-    let field_names: Vec<_> = param_fields
-        .iter()
-        .map(|f| syn::Ident::new(f, struct_name.span()))
-        .collect();
-
-    let expanded = quote! {
-        impl SqlParams for #struct_name {
-            fn params(&self) -> Vec<&(dyn ToSql + Sync)> {
-                vec![#(&self.#field_names as &(dyn ToSql + Sync)),*]
+    let ordered_fields: Vec<FieldInfo> = if where_clause.is_some() || having_clause.is_some() {
+        let mut registry = ParamRegistry::new(1);
+        if let Some((clause, span)) = where_clause {
+            let trimmed = clause.trim();
+            if !trimmed.is_empty() {
+                let _ = tokenize_clause(trimmed, &field_names, &mut registry, span)?;
             }
         }
+        if let Some((clause, span)) = having_clause {
+            let trimmed = clause.trim();
+            if !trimmed.is_empty() {
+                let _ = tokenize_clause(trimmed, &field_names, &mut registry, span)?;
+            }
+        }
+        registry
+            .params()
+            .iter()
+            .map(|name| {
+                fields
+                    .iter()
+                    .find(|f| &f.name == name)
+                    .expect("validated by tokenize_clause")
+                    .clone()
+            })
+            .collect()
+    } else {
+        fields
     };
 
-    TokenStream::from(expanded)
+    Ok(generate_params_trait_impl(
+        struct_name,
+        &input.generics,
+        quote!(SqlParams),
+        is_sqlite,
+        &ordered_fields,
+    ))
 }

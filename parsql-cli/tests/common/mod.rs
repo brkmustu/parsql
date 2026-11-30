@@ -136,6 +136,7 @@ pub fn assert_migration_applied(database_url: &str, table_name: &str) -> Result<
 }
 
 /// Assert that a migration was rolled back by checking if table doesn't exist
+#[allow(dead_code)]
 pub fn assert_migration_rolled_back(database_url: &str, table_name: &str) -> Result<()> {
     use rusqlite::Connection;
     
@@ -154,11 +155,13 @@ pub fn assert_migration_rolled_back(database_url: &str, table_name: &str) -> Res
 }
 
 /// Create a test configuration with custom settings
+#[allow(dead_code)]
 pub fn create_test_config(migrations_dir: &str) -> parsql_cli::config::Config {
     parsql_cli::config::Config::default_with_directory(migrations_dir)
 }
 
 /// Count migration files in a directory
+#[allow(dead_code)]
 pub fn count_migration_files(directory: &str) -> Result<usize> {
     let migrations_dir = Path::new(directory);
     
@@ -179,6 +182,7 @@ pub fn count_migration_files(directory: &str) -> Result<usize> {
 }
 
 /// Get all migration versions from directory
+#[allow(dead_code)]
 pub fn get_migration_versions(directory: &str) -> Result<Vec<i64>> {
     let migrations_dir = Path::new(directory);
     let mut versions = Vec::new();

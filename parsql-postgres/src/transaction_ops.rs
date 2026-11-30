@@ -1,520 +1,387 @@
-use crate::traits::{CrudOps, FromRow, SqlCommand, SqlParams, SqlQuery, UpdateParams};
-use postgres::{types::FromSql, Error, Row, Transaction};
+// `'p` is required in `where T: SqlParams<dyn ToSql + Sync + 'p>` so borrowed `<'a>` entities compile.
+#![allow(clippy::needless_lifetimes)]
 
-/// CrudOps trait implementasyonu Transaction<'_> için.
-/// Bu sayede transaction içinde tüm CRUD işlemleri extension metotları olarak kullanılabilir.
-impl<'a> CrudOps for Transaction<'a> {
-    fn insert<T: SqlCommand + SqlParams, P: for<'b> FromSql<'b> + Send + Sync>(
-        &mut self,
-        entity: T,
-    ) -> Result<P, Error> {
-        tx_insert(self, entity)
-    }
+use parsql_core::dialect::Postgres;
+use parsql_core::error::{ParsqlError, ParsqlResult};
+use parsql_core::traits::{
+    DynamicQuery, FromRow, SqlCommand, SqlInsert, SqlParams, SqlQuery, UpdateParams,
+};
+use postgres::{
+    types::{FromSql, ToSql},
+    Client, Row, Transaction,
+};
 
-    fn update<T: SqlCommand + UpdateParams>(&mut self, entity: T) -> Result<u64, Error> {
-        tx_update(self, entity)
-    }
+use crate::crud_ops::{
+    exec_count, exec_delete, exec_execute, exec_exists, exec_fetch_all, exec_fetch_exists,
+    exec_fetch_optional, exec_fetch_scalar, exec_fetch_scalar_opt, exec_filter, exec_insert,
+    exec_insert_many, exec_insert_returning, exec_select, exec_select_all, exec_update,
+    exec_update_returning_opt, map_pg_err,
+};
+use crate::traits::CrudOps;
 
-    fn delete<T: SqlCommand + SqlParams>(&mut self, entity: T) -> Result<u64, Error> {
-        tx_delete(self, entity)
-    }
-
-    fn fetch<P, R>(&mut self, params: &P) -> Result<R, Error>
+impl CrudOps for Transaction<'_> {
+    fn insert<'p, T>(&mut self, entity: &'p T) -> ParsqlResult<u64>
     where
-        P: SqlQuery<R> + SqlParams,
-        R: FromRow,
+        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
     {
-        tx_fetch(self, params)
+        exec_insert(self, entity)
     }
 
-    fn fetch_all<P, R>(&mut self, params: &P) -> Result<Vec<R>, Error>
+    fn insert_returning<'p, T, P>(&mut self, entity: &'p T) -> ParsqlResult<P>
     where
-        P: SqlQuery<R> + SqlParams,
-        R: FromRow,
+        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P: for<'a> FromSql<'a> + Send + Sync,
     {
-        tx_fetch_all(self, params)
+        exec_insert_returning(self, entity)
     }
 
-    fn select<T, F, R>(&mut self, entity: &T, to_model: F) -> Result<R, Error>
+    fn insert_many<'p, T>(&mut self, entities: &'p [T]) -> ParsqlResult<u64>
     where
-        T: SqlQuery<T> + SqlParams,
-        F: FnOnce(&Row) -> Result<R, Error>,
+        T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
     {
-        let sql = T::query();
-
-        if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-            println!("[PARSQL-POSTGRES] Execute SQL: {}", sql);
-        }
-
-        let params = entity.params();
-        let row = self.query_one(&sql, &params)?;
-        to_model(&row)
+        exec_insert_many(self, entities)
     }
 
-    fn select_all<T, F, R>(&mut self, entity: &T, to_model: F) -> Result<Vec<R>, Error>
+    fn update<'p, T>(&mut self, entity: &'p T) -> ParsqlResult<u64>
     where
-        T: SqlQuery<T> + SqlParams,
-        F: FnMut(&Row) -> Result<R, Error>,
+        T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p>,
     {
-        let sql = T::query();
+        exec_update(self, entity)
+    }
 
-        if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-            println!("[PARSQL-POSTGRES] Execute SQL: {}", sql);
-        }
+    fn update_returning<'p, T>(&mut self, entity: &'p T) -> ParsqlResult<T::Result>
+    where
+        T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p>,
+        T::Result: FromRow<Row, Error = ParsqlError>,
+    {
+        exec_update_returning_opt(self, entity)?.ok_or(ParsqlError::NotFound)
+    }
 
-        let params = entity.params();
-        let rows = self.query(&sql, &params)?;
+    fn update_returning_opt<'p, T>(&mut self, entity: &'p T) -> ParsqlResult<Option<T::Result>>
+    where
+        T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p>,
+        T::Result: FromRow<Row, Error = ParsqlError>,
+    {
+        exec_update_returning_opt(self, entity)
+    }
 
-        rows.iter().map(to_model).collect()
+    fn delete<'p, T>(&mut self, entity: &'p T) -> ParsqlResult<u64>
+    where
+        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    {
+        exec_delete(self, entity)
+    }
+
+    fn exec<'p, T>(&mut self, command: &'p T) -> ParsqlResult<u64>
+    where
+        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    {
+        exec_execute(self, command)
+    }
+
+    fn fetch<'p, P>(&mut self, params: &'p P) -> ParsqlResult<P::Result>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P::Result: FromRow<Row, Error = ParsqlError>,
+    {
+        exec_fetch_optional(self, params)?.ok_or(ParsqlError::NotFound)
+    }
+
+    fn fetch_optional<'p, P>(&mut self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P::Result: FromRow<Row, Error = ParsqlError>,
+    {
+        exec_fetch_optional(self, params)
+    }
+
+    fn fetch_one_opt<'p, P>(&mut self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P::Result: FromRow<Row, Error = ParsqlError>,
+    {
+        exec_fetch_optional(self, params)
+    }
+
+    fn fetch_all<'p, P>(&mut self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P::Result: FromRow<Row, Error = ParsqlError>,
+    {
+        exec_fetch_all(self, params)
+    }
+
+    fn fetch_scalar<'p, P>(&mut self, params: &'p P) -> ParsqlResult<P::Result>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P::Result: for<'a> FromSql<'a>,
+    {
+        exec_fetch_scalar(self, params)
+    }
+
+    fn fetch_scalar_opt<'p, P>(&mut self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P::Result: for<'a> FromSql<'a>,
+    {
+        exec_fetch_scalar_opt(self, params)
+    }
+
+    fn fetch_exists<'p, P>(&mut self, params: &'p P) -> ParsqlResult<bool>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    {
+        exec_fetch_exists(self, params)
+    }
+
+    fn filter<'p, Q>(&mut self, query: &'p Q) -> ParsqlResult<Vec<Q::Result>>
+    where
+        Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p>,
+        Q::Result: FromRow<Row, Error = ParsqlError>,
+    {
+        exec_filter(self, query)
+    }
+
+    fn count<'p, Q>(&mut self, query: &'p Q) -> ParsqlResult<i64>
+    where
+        Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p>,
+    {
+        exec_count(self, query)
+    }
+
+    fn exists<'p, Q>(&mut self, query: &'p Q) -> ParsqlResult<bool>
+    where
+        Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p>,
+    {
+        exec_exists(self, query)
+    }
+
+    fn select<'p, P, F, R>(&mut self, params: &'p P, to_model: F) -> ParsqlResult<R>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        F: FnMut(&Row) -> ParsqlResult<R>,
+    {
+        exec_select(self, params, to_model)
+    }
+
+    fn select_all<'p, P, F, R>(&mut self, params: &'p P, to_model: F) -> ParsqlResult<Vec<R>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        F: FnMut(&Row) -> ParsqlResult<R>,
+    {
+        exec_select_all(self, params, to_model)
     }
 }
 
-/// # begin
-///
-/// Yeni bir transaction başlatır.
-///
-/// ## Parametreler
-/// - `client`: Veritabanı bağlantı istemcisi
-///
-/// ## Dönüş Değeri
-/// - `Result<Transaction<'_>, Error>`: Başarılı olursa, transaction nesnesini döner; hata durumunda Error döner
-///
-/// ## Örnek Kullanım
-/// ```rust,no_run
-/// use postgres::{Client, NoTls, Error};
-/// use parsql::postgres::transactional::begin;
-///
-/// fn main() -> Result<(), Error> {
-///     let mut client = Client::connect(
-///         "host=localhost user=postgres dbname=test",
-///         NoTls,
-///     )?;
-///     
-///     let tx = begin(&mut client)?;
-///     
-///     // İşlemler...
-///     
-///     // Transaction'ı tamamla
-///     tx.commit()?;
-///     Ok(())
-/// }
-/// ```
-pub fn begin<'a>(client: &'a mut postgres::Client) -> Result<Transaction<'a>, Error> {
-    client.transaction()
+/// Begins a new PostgreSQL transaction.
+pub fn begin<'a>(client: &'a mut Client) -> ParsqlResult<Transaction<'a>> {
+    client.transaction().map_err(map_pg_err)
 }
 
-/// # tx_insert
-///
-/// Transaction içinde bir kaydı veritabanına ekler.
-///
-/// ## Parametreler
-/// - `tx`: Transaction nesnesi
-/// - `entity`: Eklenecek veri nesnesi (SqlQuery ve SqlParams trait'lerini implement etmeli)
-///
-/// ## Dönüş Değeri
-/// - `Result<(Transaction<'_>, P), Error>`: Başarılı olursa, transaction ve etkilenen kayıt sayısını döner; hata durumunda Error döner
-///
-/// ## Örnek Kullanım
-/// ```rust,no_run
-/// use postgres::{Client, NoTls, Error};
-/// use parsql::postgres::transactional::{begin, tx_insert};
-///
-/// #[derive(Insertable, SqlParams)]
-/// #[table("users")]
-/// pub struct InsertUser {
-///     pub name: String,
-///     pub email: String,
-/// }
-///
-/// fn main() -> Result<(), Error> {
-///     let mut client = Client::connect(
-///         "host=localhost user=postgres dbname=test",
-///         NoTls,
-///     )?;
-///     
-///     let mut tx = begin(&mut client)?;
-///     
-///     let insert_user = InsertUser {
-///         name: "John".to_string(),
-///         email: "john@example.com".to_string(),
-///     };
-///     
-///     let (tx, rows_affected) = tx_insert(tx, insert_user)?;
-///     
-///     // İşlemler devam edebilir...
-///     
-///     // Transaction'ı tamamla
-///     tx.commit()?;
-///     Ok(())
-/// }
-/// ```
-pub fn tx_insert<'a, T, P: for<'b> FromSql<'b> + Send + Sync>(
-    tx: &mut Transaction<'a>,
-    entity: T,
-) -> Result<P, Error>
+/// Inserts a record within a transaction.
+pub fn tx_insert<'p, T>(tx: &mut Transaction<'_>, entity: &'p T) -> ParsqlResult<u64>
 where
-    T: SqlCommand + SqlParams,
+    T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
 {
-    let sql = T::query();
-
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-POSTGRES] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    let row = tx.query_one(&sql, &params)?;
-    row.try_get::<_, P>(0)
+    exec_insert(tx, entity)
 }
 
-/// # tx_update
-///
-/// Transaction içinde bir kaydı günceller.
-///
-/// ## Parametreler
-/// - `tx`: Transaction nesnesi
-/// - `entity`: Güncellenecek veri nesnesi (SqlQuery ve UpdateParams trait'lerini implement etmeli)
-///
-/// ## Dönüş Değeri
-/// - `Result<(Transaction<'_>, u64), Error>`: Başarılı olursa, transaction ve etkilenen kayıt sayısını döner; hata durumunda Error döner
-///
-/// ## Örnek Kullanım
-/// ```rust,no_run
-/// use postgres::{Client, NoTls, Error};
-/// use parsql::postgres::transactional::{begin, tx_update};
-///
-/// #[derive(Updateable, UpdateParams)]
-/// #[table("users")]
-/// #[update("name, email")]
-/// #[where_clause("id = $")]
-/// pub struct UpdateUser {
-///     pub id: i32,
-///     pub name: String,
-///     pub email: String,
-/// }
-///
-/// fn main() -> Result<(), Error> {
-///     let mut client = Client::connect(
-///         "host=localhost user=postgres dbname=test",
-///         NoTls,
-///     )?;
-///     
-///     let mut tx = begin(&mut client)?;
-///     
-///     let update_user = UpdateUser {
-///         id: 1,
-///         name: "John Updated".to_string(),
-///         email: "john.updated@example.com".to_string(),
-///     };
-///     
-///     let (tx, rows_affected) = tx_update(tx, update_user)?;
-///     
-///     // İşlemler devam edebilir...
-///     
-///     // Transaction'ı tamamla
-///     tx.commit()?;
-///     Ok(())
-/// }
-/// ```
-pub fn tx_update<'a, T>(tx: &mut Transaction<'a>, entity: T) -> Result<u64, Error>
+/// Executes any static SQL command within a transaction.
+pub fn tx_exec<'p, T>(tx: &mut Transaction<'_>, command: &'p T) -> ParsqlResult<u64>
 where
-    T: SqlCommand + UpdateParams,
+    T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
 {
-    let sql = T::query();
-
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-POSTGRES] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    tx.execute(&sql, &params)
+    exec_execute(tx, command)
 }
 
-/// # tx_delete
-///
-/// Transaction içinde bir kaydı siler.
-///
-/// ## Parametreler
-/// - `tx`: Transaction nesnesi
-/// - `entity`: Silinecek veri nesnesi (SqlQuery ve SqlParams trait'lerini implement etmeli)
-///
-/// ## Dönüş Değeri
-/// - `Result<(Transaction<'_>, u64), Error>`: Başarılı olursa, transaction ve etkilenen kayıt sayısını döner; hata durumunda Error döner
-///
-/// ## Örnek Kullanım
-/// ```rust,no_run
-/// use postgres::{Client, NoTls, Error};
-/// use parsql::postgres::transactional::{begin, tx_delete};
-///
-/// #[derive(Deletable, SqlParams)]
-/// #[table("users")]
-/// #[where_clause("id = $")]
-/// pub struct DeleteUser {
-///     pub id: i32,
-/// }
-///
-/// fn main() -> Result<(), Error> {
-///     let mut client = Client::connect(
-///         "host=localhost user=postgres dbname=test",
-///         NoTls,
-///     )?;
-///     
-///     let mut tx = begin(&mut client)?;
-///     
-///     let delete_user = DeleteUser { id: 1 };
-///     
-///     let (tx, rows_affected) = tx_delete(tx, delete_user)?;
-///     
-///     // İşlemler devam edebilir...
-///     
-///     // Transaction'ı tamamla
-///     tx.commit()?;
-///     Ok(())
-/// }
-/// ```
-pub fn tx_delete<'a, T>(tx: &mut Transaction<'a>, entity: T) -> Result<u64, Error>
+/// Inserts a record with `RETURNING` within a transaction.
+pub fn tx_insert_returning<'p, T, P>(tx: &mut Transaction<'_>, entity: &'p T) -> ParsqlResult<P>
 where
-    T: SqlCommand + SqlParams,
+    T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    P: for<'a> FromSql<'a> + Send + Sync,
 {
-    let sql = T::query();
-
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-POSTGRES] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    tx.execute(&sql, &params)
+    exec_insert_returning(tx, entity)
 }
 
-/// # tx_fetch
-///
-/// Transaction içinde tek bir kaydı getirir.
-///
-/// ## Parametreler
-/// - `tx`: Transaction nesnesi
-/// - `entity`: Sorgu parametresi nesnesi (SqlQuery, FromRow ve SqlParams trait'lerini implement etmeli)
-///
-/// ## Dönüş Değeri
-/// - `Result<(Transaction<'_>, T), Error>`: Başarılı olursa, transaction ve bulunan kaydı döner; hata durumunda Error döner
-///
-/// ## Örnek Kullanım
-/// ```rust,no_run
-/// use postgres::{Client, NoTls, Error};
-/// use parsql::postgres::transactional::{begin, tx_fetch};
-///
-/// #[derive(Queryable, FromRow, SqlParams)]
-/// #[table("users")]
-/// #[where_clause("id = $")]
-/// pub struct GetUser {
-///     pub id: i32,
-///     pub name: String,
-///     pub email: String,
-/// }
-///
-/// fn main() -> Result<(), Error> {
-///     let mut client = Client::connect(
-///         "host=localhost user=postgres dbname=test",
-///         NoTls,
-///     )?;
-///     
-///     let mut tx = begin(&mut client)?;
-///     
-///     let get_user = GetUser {
-///         id: 1,
-///         name: String::new(),
-///         email: String::new(),
-///     };
-///     
-///     let (tx, user) = tx_fetch(tx, &get_user)?;
-///     
-///     // İşlemler devam edebilir...
-///     
-///     // Transaction'ı tamamla
-///     tx.commit()?;
-///     Ok(())
-/// }
-/// ```
-pub fn tx_fetch<'a, P, R>(tx: &mut Transaction<'a>, params: &P) -> Result<R, Error>
+/// Inserts multiple records within a transaction.
+pub fn tx_insert_many<'p, T>(tx: &mut Transaction<'_>, entities: &'p [T]) -> ParsqlResult<u64>
 where
-    P: SqlQuery<R> + SqlParams,
-    R: FromRow,
+    T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
 {
-    let sql = P::query();
-
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-POSTGRES] Execute SQL: {}", sql);
-    }
-
-    let query_params = params.params();
-    let row = tx.query_one(&sql, &query_params)?;
-    R::from_row(&row)
+    exec_insert_many(tx, entities)
 }
 
-/// # tx_fetch_all
-///
-/// Transaction içinde birden fazla kaydı getirir.
-///
-/// ## Parametreler
-/// - `tx`: Transaction nesnesi
-/// - `entity`: Sorgu parametresi nesnesi (SqlQuery, FromRow ve SqlParams trait'lerini implement etmeli)
-///
-/// ## Dönüş Değeri
-/// - `Result<(Transaction<'_>, Vec<T>), Error>`: Başarılı olursa, transaction ve bulunan kayıtların listesini döner; hata durumunda Error döner
-///
-/// ## Örnek Kullanım
-/// ```rust,no_run
-/// use postgres::{Client, NoTls, Error};
-/// use parsql::postgres::transactional::{begin, tx_fetch_all};
-///
-/// #[derive(Queryable, FromRow, SqlParams)]
-/// #[table("users")]
-/// #[where_clause("active = $")]
-/// pub struct GetUsers {
-///     pub active: bool,
-///     pub id: i32,
-///     pub name: String,
-///     pub email: String,
-/// }
-///
-/// fn main() -> Result<(), Error> {
-///     let mut client = Client::connect(
-///         "host=localhost user=postgres dbname=test",
-///         NoTls,
-///     )?;
-///     
-///     let mut tx = begin(&mut client)?;
-///     
-///     let get_users = GetUsers {
-///         active: true,
-///         id: 0,
-///         name: String::new(),
-///         email: String::new(),
-///     };
-///     
-///     let (tx, users) = tx_fetch_all(tx, &get_users)?;
-///     
-///     // İşlemler devam edebilir...
-///     
-///     // Transaction'ı tamamla
-///     tx.commit()?;
-///     Ok(())
-/// }
-/// ```
-pub fn tx_fetch_all<'a, P, R>(tx: &mut Transaction<'a>, params: &P) -> Result<Vec<R>, Error>
+/// Updates records within a transaction.
+pub fn tx_update<'p, T>(tx: &mut Transaction<'_>, entity: &'p T) -> ParsqlResult<u64>
 where
-    P: SqlQuery<R> + SqlParams,
-    R: FromRow,
+    T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p>,
 {
-    let sql = P::query();
-
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-POSTGRES] Execute SQL: {}", sql);
-    }
-
-    let query_params = params.params();
-    let rows = tx.query(&sql, &query_params)?;
-
-    let mut results = Vec::with_capacity(rows.len());
-    for row in rows {
-        results.push(R::from_row(&row)?);
-    }
-
-    Ok(results)
+    exec_update(tx, entity)
 }
 
-/// # tx_select
-///
-/// Transaction içinde özel bir sorgu çalıştırır ve sonucu dönüştürür.
-///
-/// ## Parametreler
-/// - `tx`: Transaction nesnesi
-/// - `entity`: Sorgu parametresi nesnesi (SqlQuery ve SqlParams trait'lerini implement etmeli)
-/// - `to_model`: Row nesnesini hedef nesne tipine dönüştüren fonksiyon
-///
-/// ## Dönüş Değeri
-/// - `Result<(Transaction<'_>, R), Error>`: Başarılı olursa, transaction ve dönüştürülmüş nesneyi döner; hata durumunda Error döner
-pub fn tx_select<'a, T, F, R>(tx: &mut Transaction<'a>, entity: &T, to_model: F) -> Result<R, Error>
+/// Updates records with `RETURNING` within a transaction, returning [`ParsqlError::NotFound`] when
+/// zero rows matched.
+pub fn tx_update_returning<'p, T>(
+    tx: &mut Transaction<'_>,
+    entity: &'p T,
+) -> ParsqlResult<T::Result>
 where
-    T: SqlQuery<T> + SqlParams,
-    F: Fn(&Row) -> Result<R, Error>,
+    T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p>,
+    T::Result: FromRow<Row, Error = ParsqlError>,
 {
-    let sql = T::query();
-
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-POSTGRES] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    let row = tx.query_one(&sql, &params)?;
-    to_model(&row)
+    exec_update_returning_opt(tx, entity)?.ok_or(ParsqlError::NotFound)
 }
 
-/// # tx_select_all
-///
-/// Transaction içinde özel bir sorgu çalıştırır ve tüm sonuçları dönüştürür.
-///
-/// ## Parametreler
-/// - `tx`: Transaction nesnesi
-/// - `entity`: Sorgu parametresi nesnesi (SqlQuery ve SqlParams trait'lerini implement etmeli)
-/// - `to_model`: Row nesnesini hedef nesne tipine dönüştüren fonksiyon
-///
-/// ## Dönüş Değeri
-/// - `Result<(Transaction<'_>, Vec<R>), Error>`: Başarılı olursa, transaction ve dönüştürülmüş nesnelerin listesini döner; hata durumunda Error döner
-pub fn tx_select_all<'a, T, F, R>(
-    tx: &mut Transaction<'a>,
-    entity: &T,
+/// Updates records with `RETURNING` within a transaction (`Ok(None)` when zero rows matched).
+pub fn tx_update_returning_opt<'p, T>(
+    tx: &mut Transaction<'_>,
+    entity: &'p T,
+) -> ParsqlResult<Option<T::Result>>
+where
+    T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p>,
+    T::Result: FromRow<Row, Error = ParsqlError>,
+{
+    exec_update_returning_opt(tx, entity)
+}
+
+/// Updates records within a transaction, returning [`ParsqlError::Conflict`] when zero rows matched.
+pub fn tx_update_optimistic<'p, T>(tx: &mut Transaction<'_>, entity: &'p T) -> ParsqlResult<()>
+where
+    T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p>,
+{
+    let affected = tx_update(tx, entity)?;
+    ParsqlError::require_affected(
+        affected,
+        "optimistic lock conflict: row version mismatch or row not found",
+    )
+}
+
+/// Deletes records within a transaction.
+pub fn tx_delete<'p, T>(tx: &mut Transaction<'_>, entity: &'p T) -> ParsqlResult<u64>
+where
+    T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+{
+    exec_delete(tx, entity)
+}
+
+/// Fetches a single record within a transaction.
+pub fn tx_fetch<'p, P>(tx: &mut Transaction<'_>, params: &'p P) -> ParsqlResult<P::Result>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    P::Result: FromRow<Row, Error = ParsqlError>,
+{
+    exec_fetch_optional(tx, params)?.ok_or(ParsqlError::NotFound)
+}
+
+/// Fetches an optional single record within a transaction.
+pub fn tx_fetch_optional<'p, P>(
+    tx: &mut Transaction<'_>,
+    params: &'p P,
+) -> ParsqlResult<Option<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    P::Result: FromRow<Row, Error = ParsqlError>,
+{
+    exec_fetch_optional(tx, params)
+}
+
+/// Alias for [`tx_fetch_optional`], matching [`tx_fetch_scalar_opt`].
+pub fn tx_fetch_one_opt<'p, P>(
+    tx: &mut Transaction<'_>,
+    params: &'p P,
+) -> ParsqlResult<Option<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    P::Result: FromRow<Row, Error = ParsqlError>,
+{
+    exec_fetch_optional(tx, params)
+}
+
+/// Fetches all matching records within a transaction.
+pub fn tx_fetch_all<'p, P>(tx: &mut Transaction<'_>, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    P::Result: FromRow<Row, Error = ParsqlError>,
+{
+    exec_fetch_all(tx, params)
+}
+
+/// Fetches a scalar value from the first column of the first row within a transaction.
+pub fn tx_fetch_scalar<'p, P>(tx: &mut Transaction<'_>, params: &'p P) -> ParsqlResult<P::Result>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    P::Result: for<'a> FromSql<'a>,
+{
+    exec_fetch_scalar(tx, params)
+}
+
+/// Fetches an optional scalar value within a transaction (`Ok(None)` if no row matched).
+pub fn tx_fetch_scalar_opt<'p, P>(
+    tx: &mut Transaction<'_>,
+    params: &'p P,
+) -> ParsqlResult<Option<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    P::Result: for<'a> FromSql<'a>,
+{
+    exec_fetch_scalar_opt(tx, params)
+}
+
+/// Returns `true` if a static query yields at least one row within a transaction.
+pub fn tx_fetch_exists<'p, P>(tx: &mut Transaction<'_>, params: &'p P) -> ParsqlResult<bool>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+{
+    exec_fetch_exists(tx, params)
+}
+
+/// Executes a dynamic [`DynamicQuery`] within a transaction.
+pub fn tx_filter<'p, Q>(tx: &mut Transaction<'_>, query: &'p Q) -> ParsqlResult<Vec<Q::Result>>
+where
+    Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p>,
+    Q::Result: FromRow<Row, Error = ParsqlError>,
+{
+    exec_filter(tx, query)
+}
+
+/// Executes a `SELECT COUNT(*)` query derived from [`DynamicQuery`] within a transaction.
+pub fn tx_count<'p, Q>(tx: &mut Transaction<'_>, query: &'p Q) -> ParsqlResult<i64>
+where
+    Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p>,
+{
+    exec_count(tx, query)
+}
+
+/// Executes a `SELECT 1 ... LIMIT 1` existence check derived from [`DynamicQuery`] within a transaction.
+pub fn tx_exists<'p, Q>(tx: &mut Transaction<'_>, query: &'p Q) -> ParsqlResult<bool>
+where
+    Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p>,
+{
+    exec_exists(tx, query)
+}
+
+/// Executes a static query and maps a single row within a transaction.
+pub fn tx_select<'p, P, F, R>(
+    tx: &mut Transaction<'_>,
+    params: &'p P,
     to_model: F,
-) -> Result<Vec<R>, Error>
+) -> ParsqlResult<R>
 where
-    T: SqlQuery<T> + SqlParams,
-    F: Fn(&Row) -> Result<R, Error>,
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    F: FnMut(&Row) -> ParsqlResult<R>,
 {
-    let sql = T::query();
-
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-POSTGRES] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    let rows = tx.query(&sql, &params)?;
-
-    let mut results = Vec::with_capacity(rows.len());
-    for row in rows {
-        results.push(to_model(&row)?);
-    }
-
-    Ok(results)
+    exec_select(tx, params, to_model)
 }
 
-// Geriye dönük uyumluluk için eski tx_get fonksiyonunu koruyalım
-#[deprecated(
-    since = "0.2.0",
-    note = "Renamed to `tx_fetch`. Please use `tx_fetch` function instead."
-)]
-/// # tx_get
-///
-/// Transaction içinde tek bir kaydı getirir.
-///
-/// This function is deprecated. Please use `tx_fetch` instead.
-pub fn tx_get<'a, T>(tx: &mut Transaction<'a>, params: &T) -> Result<T, Error>
+/// Executes a static query and maps all rows within a transaction.
+pub fn tx_select_all<'p, P, F, R>(
+    tx: &mut Transaction<'_>,
+    params: &'p P,
+    to_model: F,
+) -> ParsqlResult<Vec<R>>
 where
-    T: SqlQuery<T> + FromRow + SqlParams,
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    F: FnMut(&Row) -> ParsqlResult<R>,
 {
-    tx_fetch(tx, params)
-}
-
-// Geriye dönük uyumluluk için eski tx_get_all fonksiyonunu koruyalım
-#[deprecated(
-    since = "0.2.0",
-    note = "Renamed to `tx_fetch_all`. Please use `tx_fetch_all` function instead."
-)]
-/// # tx_get_all
-///
-/// Transaction içinde birden fazla kaydı getirir.
-///
-/// This function is deprecated. Please use `tx_fetch_all` instead.
-pub fn tx_get_all<'a, T>(tx: &mut Transaction<'a>, params: &T) -> Result<Vec<T>, Error>
-where
-    T: SqlQuery<T> + FromRow + SqlParams,
-{
-    tx_fetch_all(tx, params)
+    exec_select_all(tx, params, to_model)
 }

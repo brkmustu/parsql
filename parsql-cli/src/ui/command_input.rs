@@ -1,286 +1,320 @@
-//! Command input handling with auto-suggestions (Claude Code style)
+//! Interactive slash-command input box with autocomplete and history.
 
-use crossterm::event::{KeyCode, KeyEvent};
+use super::theme::ModernTheme;
 use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
     Frame,
 };
-use crate::ui::theme::ModernTheme;
 
 #[derive(Debug, Clone)]
 pub struct CommandSuggestion {
     pub command: String,
     pub description: String,
-    pub usage: String,
 }
 
-impl CommandSuggestion {
-    fn new(command: &str, description: &str, usage: &str) -> Self {
-        Self {
-            command: command.to_string(),
-            description: description.to_string(),
-            usage: usage.to_string(),
-        }
-    }
-}
-
+/// Bottom slash-command input bar supporting history and Tab completion.
 pub struct CommandInput {
     input: String,
     cursor_position: usize,
+    history: Vec<String>,
+    history_index: Option<usize>,
     suggestions: Vec<CommandSuggestion>,
-    selected_suggestion: usize,
-    all_commands: Vec<CommandSuggestion>,
+    selected_suggestion: Option<usize>,
+    is_focused: bool,
 }
 
 impl CommandInput {
+    /// Creates a focused-off command input bar preloaded with all supported commands.
+    #[must_use]
     pub fn new() -> Self {
-        let all_commands = vec![
-            CommandSuggestion::new(
-                "/help",
-                "Show help and keyboard shortcuts",
-                "/help or /h"
-            ),
-            CommandSuggestion::new(
-                "/quit",
-                "Exit the application",
-                "/quit or /q"
-            ),
-            CommandSuggestion::new(
-                "/connect",
-                "Connect to a database",
-                "/connect <database_url>"
-            ),
-            CommandSuggestion::new(
-                "/create",
-                "Create a new migration",
-                "/create <migration_name>"
-            ),
-            CommandSuggestion::new(
-                "/run",
-                "Run pending migrations",
-                "/run [--dry-run] [--target <version>]"
-            ),
-            CommandSuggestion::new(
-                "/rollback",
-                "Rollback migrations to a specific version",
-                "/rollback <version> [--dry-run]"
-            ),
-            CommandSuggestion::new(
-                "/status",
-                "Show migration status",
-                "/status [--detailed]"
-            ),
-            CommandSuggestion::new(
-                "/validate",
-                "Validate migrations",
-                "/validate [--check-gaps] [--verify-checksums]"
-            ),
-            CommandSuggestion::new(
-                "/view",
-                "View migration SQL content",
-                "/view <version> [up|down]"
-            ),
-            CommandSuggestion::new(
-                "/edit",
-                "Edit migration file in external editor",
-                "/edit <version> [up|down]"
-            ),
-            CommandSuggestion::new(
-                "/list",
-                "List migrations",
-                "/list [--pending] [--applied]"
-            ),
-            CommandSuggestion::new(
-                "/logs",
-                "Show application logs",
-                "/logs"
-            ),
-            CommandSuggestion::new(
-                "/config",
-                "Show database configuration",
-                "/config"
-            ),
-            CommandSuggestion::new(
-                "/refresh",
-                "Refresh migration data",
-                "/refresh"
-            ),
+        let suggestions = vec![
+            CommandSuggestion {
+                command: "/status".to_string(),
+                description: "Refresh migration status from database".to_string(),
+            },
+            CommandSuggestion {
+                command: "/run".to_string(),
+                description: "Apply pending migrations (/run [target|--dry])".to_string(),
+            },
+            CommandSuggestion {
+                command: "/rollback".to_string(),
+                description: "Rollback to version (/rollback <version> [--dry])".to_string(),
+            },
+            CommandSuggestion {
+                command: "/create".to_string(),
+                description: "Create migration (/create <name> [sql|rust])".to_string(),
+            },
+            CommandSuggestion {
+                command: "/lint".to_string(),
+                description: "Run DDL safety linter (/lint [postgres|sqlite|generic])".to_string(),
+            },
+            CommandSuggestion {
+                command: "/schema".to_string(),
+                description: "Introspect live database schema".to_string(),
+            },
+            CommandSuggestion {
+                command: "/profile".to_string(),
+                description: "Switch parsql.toml profile (/profile <name>)".to_string(),
+            },
+            CommandSuggestion {
+                command: "/connect".to_string(),
+                description: "Connect to database (/connect <url>)".to_string(),
+            },
+            CommandSuggestion {
+                command: "/refresh".to_string(),
+                description: "Reload current view".to_string(),
+            },
+            CommandSuggestion {
+                command: "/clear".to_string(),
+                description: "Clear output logs".to_string(),
+            },
+            CommandSuggestion {
+                command: "/help".to_string(),
+                description: "Show keyboard shortcuts and commands".to_string(),
+            },
+            CommandSuggestion {
+                command: "/quit".to_string(),
+                description: "Exit application".to_string(),
+            },
         ];
-        
+
         Self {
             input: String::new(),
             cursor_position: 0,
-            suggestions: all_commands.clone(),
-            selected_suggestion: 0,
-            all_commands,
+            history: Vec::new(),
+            history_index: None,
+            suggestions,
+            selected_suggestion: None,
+            is_focused: false,
         }
     }
-    
-    pub fn clear(&mut self) {
-        self.input.clear();
-        self.cursor_position = 0;
+
+    pub fn focus(&mut self) {
+        self.is_focused = true;
         self.update_suggestions();
     }
-    
-    pub fn get_command(&self) -> String {
-        self.input.clone()
+
+    pub fn unfocus(&mut self) {
+        self.is_focused = false;
+        self.selected_suggestion = None;
     }
-    
-    pub fn handle_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Char(c) => {
-                self.input.insert(self.cursor_position, c);
-                self.cursor_position += 1;
-                self.update_suggestions();
-            }
-            KeyCode::Backspace => {
-                if self.cursor_position > 0 {
-                    self.input.remove(self.cursor_position - 1);
-                    self.cursor_position -= 1;
-                    self.update_suggestions();
-                }
-            }
-            KeyCode::Delete => {
-                if self.cursor_position < self.input.len() {
-                    self.input.remove(self.cursor_position);
-                    self.update_suggestions();
-                }
-            }
-            KeyCode::Left => {
-                if self.cursor_position > 0 {
-                    self.cursor_position -= 1;
-                }
-            }
-            KeyCode::Right => {
-                if self.cursor_position < self.input.len() {
-                    self.cursor_position += 1;
-                }
-            }
-            KeyCode::Home => {
-                self.cursor_position = 0;
-            }
-            KeyCode::End => {
-                self.cursor_position = self.input.len();
-            }
-            KeyCode::Up => {
-                if self.selected_suggestion > 0 {
-                    self.selected_suggestion -= 1;
-                }
-            }
-            KeyCode::Down => {
-                if self.selected_suggestion < self.suggestions.len().saturating_sub(1) {
-                    self.selected_suggestion += 1;
-                }
-            }
-            _ => {}
-        }
+
+    #[must_use]
+    pub const fn is_focused(&self) -> bool {
+        self.is_focused
     }
-    
-    pub fn complete_suggestion(&mut self) {
-        if let Some(suggestion) = self.suggestions.get(self.selected_suggestion) {
-            self.input = suggestion.command.clone();
-            self.cursor_position = self.input.len();
+
+    pub fn push_char(&mut self, c: char) {
+        let byte_idx = self
+            .input
+            .char_indices()
+            .nth(self.cursor_position)
+            .map_or(self.input.len(), |(idx, _)| idx);
+        self.input.insert(byte_idx, c);
+        self.cursor_position += 1;
+        self.history_index = None;
+        self.update_suggestions();
+    }
+
+    pub fn pop_char(&mut self) {
+        if self.cursor_position > 0 {
+            self.cursor_position -= 1;
+            if let Some((byte_idx, _)) = self.input.char_indices().nth(self.cursor_position) {
+                self.input.remove(byte_idx);
+            }
+            self.history_index = None;
             self.update_suggestions();
         }
     }
-    
-    fn update_suggestions(&mut self) {
-        if self.input.is_empty() {
-            self.suggestions = self.all_commands.clone();
-        } else if self.input.starts_with('/') {
-            // Filter commands based on input
-            self.suggestions = self.all_commands
-                .iter()
-                .filter(|cmd| cmd.command.starts_with(&self.input))
-                .cloned()
-                .collect();
-        } else {
-            self.suggestions.clear();
-        }
-        
-        // Reset selection if out of bounds
-        if self.selected_suggestion >= self.suggestions.len() {
-            self.selected_suggestion = 0;
+
+    pub fn move_cursor_left(&mut self) {
+        self.cursor_position = self.cursor_position.saturating_sub(1);
+    }
+
+    pub fn move_cursor_right(&mut self) {
+        let len = self.input.chars().count();
+        if self.cursor_position < len {
+            self.cursor_position += 1;
         }
     }
-    
-    pub fn render(&self, f: &mut Frame, area: Rect) {
-        // Use the entire area for input
-        let input_area = area;
-        
-        // Only show suggestions when input starts with '/'
-        if self.input.starts_with('/') && !self.suggestions.is_empty() {
-            // Create a popup area for suggestions (Claude Code style)
-            let popup_height = std::cmp::min(self.suggestions.len() as u16 + 2, 15);
-            // Position suggestions above the input area
-            let popup_area = Rect {
-                x: area.x,
-                y: area.y.saturating_sub(popup_height + 1),
-                width: area.width,
-                height: popup_height,
-            };
-            
-            // Render suggestions
-            let suggestions: Vec<ListItem> = self.suggestions
-                .iter()
-                .enumerate()
-                .map(|(i, suggestion)| {
-                    let style = if i == self.selected_suggestion {
-                        Style::default().bg(ModernTheme::SELECTION_BG).fg(ModernTheme::TEXT_PRIMARY).add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(ModernTheme::TEXT_PRIMARY)
-                    };
-                    
-                    let content = vec![
-                        Line::from(vec![
-                            Span::styled(&suggestion.command, Style::default().fg(ModernTheme::ACCENT_PRIMARY).add_modifier(if i == self.selected_suggestion { Modifier::BOLD } else { Modifier::empty() })),
-                            Span::styled(" - ", Style::default().fg(ModernTheme::TEXT_DIM)),
-                            Span::styled(&suggestion.description, style),
-                        ]),
-                    ];
-                    
-                    ListItem::new(content)
-                })
-                .collect();
-            
-            let suggestions_list = List::new(suggestions)
-                .block(Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(ModernTheme::BORDER_FOCUSED))
-                    .title(" Commands ")
-                    .title_style(Style::default().fg(ModernTheme::ACCENT_PRIMARY).add_modifier(Modifier::BOLD))
-                    .style(Style::default().bg(ModernTheme::COMMAND_BG)));
-            
-            // Clear the popup area first
-            f.render_widget(Block::default().style(Style::default().bg(ModernTheme::COMMAND_BG)), popup_area);
-            f.render_widget(suggestions_list, popup_area);
+
+    pub fn submit(&mut self) -> Option<String> {
+        let trimmed = self.input.trim().to_string();
+        if trimmed.is_empty() {
+            self.clear();
+            return None;
         }
-        
-        // Render input field with prominent styling
-        let input_display = if self.input.is_empty() {
-            "/".to_string()
-        } else {
-            self.input.clone()
+
+        if self.history.last() != Some(&trimmed) {
+            self.history.push(trimmed.clone());
+        }
+        self.clear();
+        Some(trimmed)
+    }
+
+    pub fn clear(&mut self) {
+        self.input.clear();
+        self.cursor_position = 0;
+        self.history_index = None;
+        self.selected_suggestion = None;
+    }
+
+    pub fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let next = match self.history_index {
+            None => self.history.len() - 1,
+            Some(idx) => idx.saturating_sub(1),
         };
-        
-        let input_widget = Paragraph::new(input_display.as_str())
-            .style(Style::default().fg(ModernTheme::TEXT_PRIMARY).bg(ModernTheme::COMMAND_BG))
-            .block(Block::default()
+        self.history_index = Some(next);
+        self.input = self.history[next].clone();
+        self.cursor_position = self.input.chars().count();
+        self.update_suggestions();
+    }
+
+    pub fn history_next(&mut self) {
+        let Some(idx) = self.history_index else {
+            return;
+        };
+        if idx + 1 < self.history.len() {
+            let next = idx + 1;
+            self.history_index = Some(next);
+            self.input = self.history[next].clone();
+            self.cursor_position = self.input.chars().count();
+        } else {
+            self.history_index = None;
+            self.input.clear();
+            self.cursor_position = 0;
+        }
+        self.update_suggestions();
+    }
+
+    pub fn apply_selected_suggestion(&mut self) {
+        let filtered = self.filtered_suggestions();
+        if let Some(first) = self
+            .selected_suggestion
+            .and_then(|idx| filtered.get(idx).copied())
+            .or_else(|| filtered.first().copied())
+        {
+            self.input = format!("{} ", first.command);
+            self.cursor_position = self.input.chars().count();
+            self.selected_suggestion = None;
+        }
+    }
+
+    fn update_suggestions(&mut self) {
+        let count = self.filtered_suggestions().len();
+        self.selected_suggestion = if self.input.starts_with('/') && count > 0 {
+            Some(0)
+        } else {
+            None
+        };
+    }
+
+    fn filtered_suggestions(&self) -> Vec<&CommandSuggestion> {
+        if !self.input.starts_with('/') {
+            return Vec::new();
+        }
+        let needle = self.input.trim();
+        self.suggestions
+            .iter()
+            .filter(|s| s.command.starts_with(needle))
+            .collect()
+    }
+
+    pub fn render(&self, f: &mut Frame, area: Rect) {
+        let border_color = if self.is_focused {
+            ModernTheme::BORDER_FOCUSED
+        } else {
+            ModernTheme::BORDER_PRIMARY
+        };
+
+        let display_line = if self.input.is_empty() && !self.is_focused {
+            Line::from(Span::styled(
+                "Press '/' for commands (/run, /rollback, /lint, /schema, /profile, /connect, /help)",
+                Style::default().fg(ModernTheme::TEXT_DIM),
+            ))
+        } else {
+            Line::from(vec![
+                Span::styled(
+                    "> ",
+                    Style::default()
+                        .fg(ModernTheme::ACCENT_PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(&self.input, Style::default().fg(ModernTheme::TEXT_PRIMARY)),
+            ])
+        };
+
+        let paragraph = Paragraph::new(display_line).block(
+            Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(ModernTheme::BORDER_FOCUSED).add_modifier(Modifier::BOLD))
-                .title(" Command (ESC to cancel) ")
-                .title_style(Style::default().fg(ModernTheme::ACCENT_PRIMARY).add_modifier(Modifier::BOLD))
-                .style(Style::default().bg(ModernTheme::COMMAND_BG)));
-        
-        f.render_widget(input_widget, input_area);
-        
-        // Set cursor position
-        f.set_cursor_position((
-            input_area.x + self.cursor_position as u16 + 1 + if self.input.is_empty() { 1 } else { 0 },
-            input_area.y + 1,
-        ));
+                .border_style(Style::default().fg(border_color))
+                .title(if self.is_focused {
+                    " Command Input (Tab: autocomplete, Esc: cancel) "
+                } else {
+                    " Command Input "
+                })
+                .style(Style::default().bg(ModernTheme::COMMAND_BG)),
+        );
+
+        f.render_widget(paragraph, area);
+
+        if self.is_focused {
+            let cursor_offset = u16::try_from(self.cursor_position).unwrap_or(0);
+            let x = area.x.saturating_add(3).saturating_add(cursor_offset);
+            let max_x = area.x.saturating_add(area.width.saturating_sub(2));
+            f.set_cursor_position((x.min(max_x), area.y.saturating_add(1)));
+
+            let filtered = self.filtered_suggestions();
+            if !filtered.is_empty() && !self.input.contains(' ') {
+                let popup_h = u16::try_from(filtered.len().min(7)).unwrap_or(5).saturating_add(2);
+                if area.y > popup_h {
+                    let popup_area = Rect {
+                        x: area.x,
+                        y: area.y.saturating_sub(popup_h),
+                        width: area.width.min(72),
+                        height: popup_h,
+                    };
+                    let items: Vec<ListItem> = filtered
+                        .iter()
+                        .take(7)
+                        .enumerate()
+                        .map(|(idx, sug)| {
+                            let is_sel = self.selected_suggestion == Some(idx);
+                            let style = if is_sel {
+                                Style::default()
+                                    .bg(ModernTheme::BG_TERTIARY)
+                                    .fg(ModernTheme::ACCENT_PRIMARY)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(ModernTheme::TEXT_PRIMARY)
+                            };
+                            ListItem::new(Line::from(vec![
+                                Span::styled(format!("{:<14} ", sug.command), style),
+                                Span::styled(
+                                    &sug.description,
+                                    Style::default().fg(ModernTheme::TEXT_SECONDARY),
+                                ),
+                            ]))
+                        })
+                        .collect();
+
+                    f.render_widget(Clear, popup_area);
+                    let list = List::new(items).block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(ModernTheme::BORDER_FOCUSED))
+                            .title(" Commands ")
+                            .style(Style::default().bg(ModernTheme::BG_PRIMARY)),
+                    );
+                    f.render_widget(list, popup_area);
+                }
+            }
+        }
     }
 }

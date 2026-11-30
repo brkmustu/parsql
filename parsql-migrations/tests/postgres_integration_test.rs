@@ -4,8 +4,8 @@
 
 use parsql_migrations::{
     prelude::*,
-    traits_v2::{Migration, MigrationConnection},
-    postgres::PostgresMigrationConnection,
+    traits_simple::{Migration, MigrationConnection},
+    postgres_simple::PostgresMigrationConnection,
 };
 use postgres::{Client, NoTls};
 use std::env;
@@ -205,9 +205,83 @@ fn test_postgres_checksum_verification() {
     runner2.add_migration(Box::new(CreateUsersTable));
     
     // This should detect the checksum mismatch
+    let mut migration_conn = PostgresMigrationConnection::new(&mut client);
     let status = runner2.status(&mut migration_conn).unwrap();
     assert!(status[0].applied);
     
     // In a real implementation, we would verify checksums during status check
     // For now, just verify the migration was marked as applied
+}
+
+#[test]
+#[ignore]
+fn test_postgres_engine_and_introspect() {
+    let url = get_test_db_url();
+    let dir = tempfile::tempdir().unwrap();
+    let mig_dir = dir.path().join("migrations");
+    std::fs::create_dir_all(&mig_dir).unwrap();
+
+    let table_name = "parsql_engine_test_mig";
+    // Clean previous state if any
+    let mut cleanup_client = parsql_migrations::tls::connect_postgres_sync(&url)
+        .expect("Failed to connect to database");
+    let _ = cleanup_client.batch_execute(&format!(
+        "DROP TABLE IF EXISTS engine_posts CASCADE;
+         DROP TABLE IF EXISTS engine_users CASCADE;
+         DROP TABLE IF EXISTS {table_name};"
+    ));
+
+    std::fs::write(
+        mig_dir.join("1_create_engine_users.up.sql"),
+        "CREATE TABLE engine_users (
+            id BIGINT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE
+        );",
+    )
+    .unwrap();
+    std::fs::write(
+        mig_dir.join("1_create_engine_users.down.sql"),
+        "DROP TABLE IF EXISTS engine_users;",
+    )
+    .unwrap();
+
+    std::fs::write(
+        mig_dir.join("2_create_engine_posts.up.sql"),
+        "CREATE TABLE engine_posts (
+            id BIGINT PRIMARY KEY,
+            user_id BIGINT NOT NULL REFERENCES engine_users(id),
+            title TEXT NOT NULL
+        );",
+    )
+    .unwrap();
+    std::fs::write(
+        mig_dir.join("2_create_engine_posts.down.sql"),
+        "DROP TABLE IF EXISTS engine_posts;",
+    )
+    .unwrap();
+
+    let cfg = MigrationConfig::new().with_table_name(table_name);
+    let engine = parsql_migrations::MigrationEngine::new(&mig_dir, cfg);
+
+    let ver_info = parsql_migrations::MigrationEngine::test_connection(&url).unwrap();
+    assert!(!ver_info.is_empty());
+
+    let run_out = engine.run(&url, None, false).unwrap();
+    assert_eq!(run_out.report.unwrap().successful_count(), 2);
+
+    let statuses = engine.status(&url).unwrap();
+    assert_eq!(statuses.len(), 2);
+    assert!(statuses.iter().all(|s| s.applied && s.checksum_matches == Some(true)));
+
+    let schema = engine.introspect(&url).unwrap();
+    assert!(schema.tables.iter().any(|t| t.name == "engine_users"));
+    assert!(schema.tables.iter().any(|t| t.name == "engine_posts"));
+
+    let summary = engine.validate(Some(&url), true, true).unwrap();
+    assert!(summary.checksum_mismatches.is_empty());
+
+    let rb_out = engine.rollback(&url, 0, false).unwrap();
+    assert_eq!(rb_out.report.unwrap().successful_count(), 2);
+
+    let _ = cleanup_client.batch_execute(&format!("DROP TABLE IF EXISTS {table_name};"));
 }

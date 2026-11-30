@@ -1,0 +1,34 @@
+[package]
+name = "parsql-mcp"
+description = "Read-only-by-default stdio Model Context Protocol (MCP) server for parsql schemas, migrations, DDL linting, query plans, and Rust code generation."
+authors.workspace = true
+edition.workspace = true
+categories.workspace = true
+keywords.workspace = true
+repository.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+parsql-core = { workspace = true }
+parsql-migrations = { path = "../parsql-migrations", version = "0.6.0", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+
+rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+postgres = { version = "0.19", optional = true }
+
+[features]
+default = ["sqlite", "postgres"]
+sqlite = ["dep:rusqlite", "parsql-migrations/sqlite"]
+postgres = ["dep:postgres", "parsql-migrations/postgres", "parsql-migrations/tls"]
+
+[dev-dependencies]
+tempfile = "3.10"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

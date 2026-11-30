@@ -1,684 +1,558 @@
-use rusqlite::{types::FromSql, Error, Row, ToSql};
+// `'p` is required in `where T: SqlParams<dyn ToSql + 'p>` so borrowed `<'a>` entities compile.
+#![allow(clippy::needless_lifetimes)]
 
-use crate::traits::{CrudOps, FromRow, SqlCommand, SqlParams, SqlQuery, UpdateParams};
+use parsql_core::dialect::Sqlite;
+use parsql_core::error::{DbErrorKind, ParsqlError, ParsqlResult};
+use parsql_core::query::build_insert_many_sql;
+use parsql_core::trace_sql;
+use parsql_core::traits::{
+    DynamicQuery, FromRow, ParamBatch, SqlCommand, SqlInsert, SqlParams, SqlQuery, UpdateParams,
+};
+use rusqlite::{types::FromSql, Connection, Row, ToSql};
 
-// CrudOps trait implementasyonu rusqlite::Connection için
-impl CrudOps for rusqlite::Connection {
-    fn insert<T: SqlCommand + SqlParams, P: for<'a> FromSql + Send + Sync>(
-        &self,
-        entity: T,
-    ) -> Result<P, Error> {
+use crate::traits::CrudOps;
+
+const SQLITE_MAX_BATCH_PARAMS: usize = 32_000;
+
+pub(crate) fn map_sqlite_err(err: rusqlite::Error) -> ParsqlError {
+    match &err {
+        rusqlite::Error::QueryReturnedNoRows => ParsqlError::NotFound,
+        rusqlite::Error::SqliteFailure(ffi_err, msg) => {
+            use rusqlite::ErrorCode;
+            let code_str = ffi_err.extended_code.to_string();
+            let detail = msg.clone().unwrap_or_else(|| err.to_string());
+            let kind = match (ffi_err.code, ffi_err.extended_code) {
+                (_, 1555 | 2067) => Some(DbErrorKind::UniqueViolation),
+                (_, 787) => Some(DbErrorKind::ForeignKeyViolation),
+                (_, 1299) => Some(DbErrorKind::NotNullViolation),
+                (_, 275) => Some(DbErrorKind::CheckViolation),
+                (ErrorCode::ConstraintViolation, _) => Some(DbErrorKind::Other),
+                (ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked, _) => Some(DbErrorKind::Busy),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                ParsqlError::Constraint {
+                    kind,
+                    sqlstate: Some(code_str),
+                    constraint: None,
+                    message: detail,
+                }
+            } else {
+                ParsqlError::Database(err.to_string())
+            }
+        }
+        _ => ParsqlError::Database(err.to_string()),
+    }
+}
+
+fn usize_to_u64(val: usize) -> ParsqlResult<u64> {
+    u64::try_from(val).map_err(|e| ParsqlError::Other(e.to_string()))
+}
+
+fn decode_first_col<S: FromSql>(row: &Row<'_>) -> ParsqlResult<S> {
+    let val = row.get_ref(0).map_err(map_sqlite_err)?;
+    S::column_result(val).map_err(|e| ParsqlError::ColumnDecode {
+        column: "0".to_string(),
+        message: e.to_string(),
+    })
+}
+
+impl CrudOps for Connection {
+    fn insert<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
+    where
+        T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    {
         insert(self, entity)
     }
 
-    fn update<T: SqlCommand + UpdateParams>(&self, entity: T) -> Result<usize, Error> {
+    fn insert_returning<'p, T, P>(&self, entity: &'p T) -> ParsqlResult<P>
+    where
+        T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P: FromSql + Send + Sync,
+    {
+        insert_returning(self, entity)
+    }
+
+    fn insert_many<'p, T>(&self, entities: &'p [T]) -> ParsqlResult<u64>
+    where
+        T: SqlInsert<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    {
+        insert_many(self, entities)
+    }
+
+    fn update<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
+    where
+        T: SqlCommand<Sqlite> + UpdateParams<dyn ToSql + 'p>,
+    {
         update(self, entity)
     }
 
-    fn delete<T: SqlCommand + SqlParams>(&self, entity: T) -> Result<usize, Error> {
+    fn update_returning<'p, T>(&self, entity: &'p T) -> ParsqlResult<T::Result>
+    where
+        T: SqlQuery<Sqlite> + UpdateParams<dyn ToSql + 'p>,
+        T::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+    {
+        update_returning(self, entity)
+    }
+
+    fn update_returning_opt<'p, T>(&self, entity: &'p T) -> ParsqlResult<Option<T::Result>>
+    where
+        T: SqlQuery<Sqlite> + UpdateParams<dyn ToSql + 'p>,
+        T::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+    {
+        update_returning_opt(self, entity)
+    }
+
+    fn delete<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
+    where
+        T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    {
         delete(self, entity)
     }
 
-    fn fetch<P, R>(&self, params: &P) -> Result<R, Error>
+    fn exec<'p, T>(&self, command: &'p T) -> ParsqlResult<u64>
     where
-        P: SqlQuery<R> + SqlParams,
-        R: FromRow,
+        T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    {
+        exec(self, command)
+    }
+
+    fn fetch<'p, P>(&self, params: &'p P) -> ParsqlResult<P::Result>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
     {
         fetch(self, params)
     }
 
-    fn fetch_all<P, R>(&self, params: &P) -> Result<Vec<R>, Error>
+    fn fetch_optional<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
     where
-        P: SqlQuery<R> + SqlParams,
-        R: FromRow,
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+    {
+        fetch_optional(self, params)
+    }
+
+    fn fetch_one_opt<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+    {
+        fetch_optional(self, params)
+    }
+
+    fn fetch_all<'p, P>(&self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
     {
         fetch_all(self, params)
     }
 
-    fn select<T: SqlQuery<T> + SqlParams, F, R>(&self, entity: &T, to_model: F) -> Result<R, Error>
+    fn fetch_scalar<'p, P>(&self, params: &'p P) -> ParsqlResult<P::Result>
     where
-        F: Fn(&Row) -> Result<R, Error>,
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: FromSql,
     {
-        let sql = T::query();
-        if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-            println!("[PARSQL-SQLITE] Execute SQL: {}", sql);
-        }
-
-        let params = entity.params();
-        let param_refs: Vec<&dyn ToSql> = params.iter().map(|p| *p as &dyn ToSql).collect();
-        self.query_row(&sql, param_refs.as_slice(), to_model)
+        fetch_scalar(self, params)
     }
 
-    fn select_all<T: SqlQuery<T> + SqlParams, F, R>(
-        &self,
-        entity: &T,
-        to_model: F,
-    ) -> Result<Vec<R>, Error>
+    fn fetch_scalar_opt<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
     where
-        F: Fn(&Row) -> Result<R, Error>,
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: FromSql,
     {
-        let sql = T::query();
-        if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-            println!("[PARSQL-SQLITE] Execute SQL: {}", sql);
-        }
+        fetch_scalar_opt(self, params)
+    }
 
-        let params = entity.params();
-        let param_refs: Vec<&dyn ToSql> = params.iter().map(|p| *p as &dyn ToSql).collect();
-        let mut stmt = self.prepare(&sql)?;
-        let rows = stmt.query_map(param_refs.as_slice(), to_model)?;
+    fn fetch_exists<'p, P>(&self, params: &'p P) -> ParsqlResult<bool>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    {
+        fetch_exists(self, params)
+    }
 
-        let mut results = Vec::new();
-        for row in rows {
-            results.push(row?);
-        }
+    fn filter<'p, Q>(&self, query: &'p Q) -> ParsqlResult<Vec<Q::Result>>
+    where
+        Q: DynamicQuery<Sqlite, dyn ToSql + 'p>,
+        Q::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+    {
+        filter(self, query)
+    }
 
-        Ok(results)
+    fn count<'p, Q>(&self, query: &'p Q) -> ParsqlResult<i64>
+    where
+        Q: DynamicQuery<Sqlite, dyn ToSql + 'p>,
+    {
+        count(self, query)
+    }
+
+    fn exists<'p, Q>(&self, query: &'p Q) -> ParsqlResult<bool>
+    where
+        Q: DynamicQuery<Sqlite, dyn ToSql + 'p>,
+    {
+        exists(self, query)
+    }
+
+    fn select<'p, P, F, R>(&self, params: &'p P, to_model: F) -> ParsqlResult<R>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        F: FnMut(&Row<'_>) -> ParsqlResult<R>,
+    {
+        select(self, params, to_model)
+    }
+
+    fn select_all<'p, P, F, R>(&self, params: &'p P, to_model: F) -> ParsqlResult<Vec<R>>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        F: FnMut(&Row<'_>) -> ParsqlResult<R>,
+    {
+        select_all(self, params, to_model)
     }
 }
 
-/// # insert
-///
-/// Inserts a new record into the SQLite database.
-///
-/// ## Parameters
-/// - `conn`: SQLite database connection
-/// - `entity`: Data object to be inserted (must implement SqlCommand and SqlParams traits)
-///
-/// ## Return Value
-/// - `Result<usize, rusqlite::Error>`: On success, returns the number of inserted records; on failure, returns Error
-///
-/// ## Struct Definition
-/// Structs used with this function should be annotated with the following derive macros:
-///
-/// ```rust,no_run
-/// #[derive(Insertable, SqlParams)]  // Required macros
-/// #[table("table_name")]            // Table name to insert into
-/// pub struct MyEntity {
-///     pub field1: String,
-///     pub field2: i32,
-///     // ...
-/// }
-/// ```
-///
-/// - `Insertable`: Automatically generates SQL INSERT statements
-/// - `SqlParams`: Automatically generates SQL parameters
-/// - `#[table("table_name")]`: Specifies the table name for the insertion
-///
-/// ## Example Usage
-///
-/// ```rust,no_run
-/// use rusqlite::{Connection, Result};
-/// use parsql_macros::{Insertable, SqlParams};
-/// use parsql_sqlite::insert;
-///
-/// fn main() -> Result<()> {
-///     // Create a database connection
-///     let conn = Connection::open("test.db")?;
-///
-///     // Create the table
-///     conn.execute("CREATE TABLE users (name TEXT, email TEXT, state INTEGER)", [])?;
-///
-///     // Define your entity with appropriate macros
-///     #[derive(Insertable, SqlParams)]
-///     #[table("users")]
-///     pub struct InsertUser {
-///         pub name: String,
-///         pub email: String,
-///         pub state: i16,
-///     }
-///
-///     // Create a new instance of your entity
-///     let insert_user = InsertUser {
-///         name: "John".to_string(),
-///         email: "john@example.com".to_string(),
-///         state: 1,
-///     };
-///
-///     // Insert into database
-///     let insert_result = insert(&conn, insert_user)?;
-///     println!("Insert result: {:?}", insert_result);
-///     Ok(())
-/// }
-/// ```
-pub fn insert<T: SqlCommand + SqlParams, P: for<'a> FromSql + Send + Sync>(
-    conn: &rusqlite::Connection,
-    entity: T,
-) -> Result<P, rusqlite::Error> {
-    let sql = T::query();
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-SQLITE] Execute SQL: {}", sql);
-    }
+/// Inserts a record and returns the number of affected rows.
+pub fn insert<'p, T>(conn: &Connection, entity: &'p T) -> ParsqlResult<u64>
+where
+    T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
+{
+    exec(conn, entity)
+}
 
-    let params = entity.params();
-    let param_refs: Vec<&dyn ToSql> = params.iter().map(|p| *p as &dyn ToSql).collect();
+/// Executes any static SQL command (`sql_exec!`, `INSERT`, `UPDATE`, `DELETE`) and returns
+/// the number of affected rows.
+pub fn exec<'p, T>(conn: &Connection, command: &'p T) -> ParsqlResult<u64>
+where
+    T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
+{
+    let sql = T::SQL;
+    trace_sql!(sql, dialect = "sqlite");
+    let params = command.params()?;
+    let refs = params.as_refs();
+    let mut stmt = conn.prepare_cached(sql).map_err(map_sqlite_err)?;
+    let affected = stmt.execute(refs.as_slice()).map_err(map_sqlite_err)?;
+    usize_to_u64(affected)
+}
 
-    // Check if the SQL contains RETURNING clause
-    if sql.to_uppercase().contains("RETURNING") {
-        // Use query_row for RETURNING statements
-        conn.query_row(&sql, param_refs.as_slice(), |row| {
-            P::column_result(row.get_ref(0)?).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Integer,
-                    Box::new(e),
-                )
-            })
-        })
+/// Inserts a record and returns the `RETURNING` column (or `last_insert_rowid()` if no `RETURNING` clause).
+pub fn insert_returning<'p, T, P>(conn: &Connection, entity: &'p T) -> ParsqlResult<P>
+where
+    T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    P: FromSql + Send + Sync,
+{
+    let sql = T::SQL;
+    trace_sql!(sql, dialect = "sqlite");
+    let params = entity.params()?;
+    let refs = params.as_refs();
+    let mut stmt = conn.prepare_cached(sql).map_err(map_sqlite_err)?;
+
+    if sql.contains(" RETURNING ") {
+        let mut rows = stmt.query(refs.as_slice()).map_err(map_sqlite_err)?;
+        let row = rows
+            .next()
+            .map_err(map_sqlite_err)?
+            .ok_or(ParsqlError::NotFound)?;
+        decode_first_col(row)
     } else {
-        // Use execute for regular INSERT statements
-        conn.execute(&sql, param_refs.as_slice())?;
-
-        // Get the last inserted ID and use FromSql to convert it
+        stmt.execute(refs.as_slice()).map_err(map_sqlite_err)?;
         let last_id = conn.last_insert_rowid();
         P::column_result(rusqlite::types::ValueRef::Integer(last_id)).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(
-                0,
-                rusqlite::types::Type::Integer,
-                Box::new(e),
-            )
+            ParsqlError::ColumnDecode {
+                column: "last_insert_rowid".to_string(),
+                message: e.to_string(),
+            }
         })
     }
 }
 
-/// # update
-///
-/// Updates a record in the database.
-///
-/// ## Parameters
-/// - `conn`: SQLite database connection
-/// - `entity`: The entity to update (must implement SqlCommand and UpdateParams traits)
-///
-/// ## Return Value
-/// - `Result<usize, Error>`: On success, returns the number of rows affected; on failure, returns Error
-///
-/// ## Struct Definition
-/// Structs used with this function should be annotated with the following derive macros:
-///
-/// ```rust,no_run
-/// use parsql_macros::{Updateable, UpdateParams};
-///
-/// #[derive(Updateable, UpdateParams)]  // Required macros
-/// #[table("table_name")]              // Table name to update
-/// #[update("field1, field2")]         // Fields to update
-/// #[where_clause("id = ?")]           // Update condition
-/// pub struct MyEntity {
-///     pub id: i64,                    // Field used in the where clause
-///     pub field1: String,             // Fields to update
-///     pub field2: i32,
-/// }
-/// ```
-///
-/// ## Example Usage
-///
-/// ```rust,no_run
-/// use rusqlite::{Connection, Result};
-/// use parsql_macros::{Updateable, UpdateParams};
-/// use parsql_sqlite::update;
-///
-/// fn main() -> Result<()> {
-///     // Create database connection
-///     let conn = Connection::open("test.db")?;
-///     conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, state INTEGER)", [])?;
-///     conn.execute("INSERT INTO users (id, name, email, state) VALUES (1, 'Old Name', 'old@example.com', 0)", [])?;
-///
-///     // Define an entity for updating
-///     #[derive(Updateable, UpdateParams)]
-///     #[table("users")]
-///     #[update("name, email")]
-///     #[where_clause("id = ?")]
-///     pub struct UpdateUser {
-///         pub id: i64,
-///         pub name: String,
-///         pub email: String,
-///         pub state: i16,  // Not included in the update
-///     }
-///
-///     // Create the update parameters (update user with id 1)
-///     let update_query = UpdateUser {
-///         id: 1,
-///         name: String::from("John Updated"),
-///         email: String::from("john.updated@example.com"),
-///         state: 1,
-///     };
-///
-///     // Execute update
-///     let update_result = update(&conn, update_query)?;
-///     println!("Update result: {:?}", update_result);
-///     Ok(())
-/// }
-/// ```
-pub fn update<T: SqlCommand + UpdateParams>(
-    conn: &rusqlite::Connection,
-    entity: T,
-) -> Result<usize, Error> {
-    let sql = T::query();
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-SQLITE] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    let param_refs: Vec<&dyn ToSql> = params.iter().map(|p| *p as &dyn ToSql).collect();
-    let affected_rows = conn.execute(&sql, param_refs.as_slice())?;
-    Ok(affected_rows)
-}
-
-/// # delete
-///
-/// Deletes a record from the database.
-///
-/// ## Parameters
-/// - `conn`: SQLite database connection
-/// - `entity`: Data object containing deletion parameters (must implement SqlCommand and SqlParams traits)
-///
-/// ## Return Value
-/// - `Result<usize, Error>`: On success, returns the number of deleted records; on failure, returns Error
-///
-/// ## Struct Definition
-/// Structs used with this function should be annotated with the following derive macros:
-///
-/// ```rust,no_run
-/// #[derive(Deletable, SqlParams)]   // Required macros
-/// #[table("table_name")]            // Table name to delete from
-/// #[where_clause("id = ?")]         // Delete condition
-/// pub struct MyEntity {
-///     pub id: i64,                  // Field used in the condition
-/// }
-/// ```
-///
-/// - `Deletable`: Automatically generates SQL DELETE statements
-/// - `SqlParams`: Automatically generates SQL parameters
-/// - `#[table("table_name")]`: Specifies the table name for the deletion
-/// - `#[where_clause("id = ?")]`: Specifies the delete condition (`?` will be replaced with parameter value)
-///
-/// ## Example Usage
-///
-/// ```rust,no_run
-/// use rusqlite::{Connection, Result};
-/// use parsql_macros::{Deletable, SqlParams};
-/// use parsql_sqlite::delete;
-///
-/// fn main() -> Result<()> {
-///     // Create database connection
-///     let conn = Connection::open("test.db")?;
-///     conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)", [])?;
-///     conn.execute("INSERT INTO users (id, name, email) VALUES (1, 'John', 'john@example.com')", [])?;
-///
-///     // Define a delete query
-///     #[derive(Deletable, SqlParams)]
-///     #[table("users")]
-///     #[where_clause("id = ?")]
-///     pub struct DeleteUser {
-///         pub id: i64,
-///     }
-///
-///     // Create delete parameters (delete user with ID 1)
-///     let delete_query = DeleteUser { id: 1 };
-///
-///     // Execute delete
-///     let delete_result = delete(&conn, delete_query)?;
-///     println!("Delete result: {:?}", delete_result);
-///     Ok(())
-/// }
-/// ```
-pub fn delete<T: SqlCommand + SqlParams>(
-    conn: &rusqlite::Connection,
-    entity: T,
-) -> Result<usize, Error> {
-    let sql = T::query();
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-SQLITE] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    let param_refs: Vec<&dyn ToSql> = params.iter().map(|p| *p as &dyn ToSql).collect();
-    let affected_rows = conn.execute(&sql, param_refs.as_slice())?;
-    Ok(affected_rows)
-}
-
-/// # fetch
-///
-/// Retrieves a single record from the database based on a specific condition.
-///
-/// ## Parameters
-/// - `conn`: SQLite database connection
-/// - `entity`: Query parameter object (must implement SqlQuery, FromRow, and SqlParams traits)
-///
-/// ## Return Value
-/// - `Result<T, Error>`: On success, returns the queried record; on failure, returns Error
-///
-/// ## Struct Definition
-/// Structs used with this function should be annotated with the following derive macros:
-///
-/// ```rust,no_run
-/// #[derive(Queryable, FromRow, SqlParams)]  // Required macros
-/// #[table("table_name")]                    // Table name to query
-/// #[where_clause("id = ?")]                 // Query condition
-/// pub struct MyEntity {
-///     pub id: i64,                          // Field used in the condition
-///     pub field1: String,                   // Fields to retrieve
-///     pub field2: i32,
-/// }
-/// ```
-///
-/// ## Example Usage
-///
-/// ```rust,no_run
-/// use rusqlite::{Connection, Result};
-/// use parsql_macros::{Queryable, FromRow, SqlParams};
-/// use parsql_sqlite::fetch;
-///
-/// fn main() -> Result<()> {
-///     // Create database connection
-///     let conn = Connection::open("test.db")?;
-///     conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)", [])?;
-///     conn.execute("INSERT INTO users (id, name, email) VALUES (1, 'John', 'john@example.com')", [])?;
-///
-///     // Define a query
-///     #[derive(Queryable, FromRow, SqlParams)]
-///     #[table("users")]
-///     #[where_clause("id = ?")]
-///     pub struct GetUser {
-///         pub id: i64,
-///         pub name: String,
-///         pub email: String,
-///     }
-///
-///     // Create query parameters (get user with ID 1)
-///     let get_query = GetUser {
-///         id: 1,
-///         name: String::new(),
-///         email: String::new(),
-///     };
-///
-///     // Execute query
-///     let user = fetch(&conn, &get_query)?;
-///     println!("User: {:?}", user);
-///     Ok(())
-/// }
-/// ```
-pub fn fetch<P, R>(conn: &rusqlite::Connection, params: &P) -> Result<R, Error>
+/// Inserts multiple records in chunked multi-row `INSERT` batches.
+pub fn insert_many<'p, T>(conn: &Connection, entities: &'p [T]) -> ParsqlResult<u64>
 where
-    P: SqlQuery<R> + SqlParams,
-    R: FromRow,
+    T: SqlInsert<Sqlite> + SqlParams<dyn ToSql + 'p>,
 {
-    let sql = P::query();
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-SQLITE] Execute SQL: {}", sql);
+    if entities.is_empty() {
+        return Ok(0);
+    }
+    if entities.len() == 1 {
+        return insert(conn, &entities[0]);
     }
 
-    let query_params = params.params();
-    let param_refs: Vec<&dyn ToSql> = query_params.iter().map(|p| *p as &dyn ToSql).collect();
-    conn.query_row(&sql, param_refs.as_slice(), |row| R::from_row(row))
+    let col_count = T::COLUMNS.len().max(1);
+    let chunk_size = (SQLITE_MAX_BATCH_PARAMS / col_count).max(1);
+    let mut total_affected = 0u64;
+
+    for chunk in entities.chunks(chunk_size) {
+        let sql = build_insert_many_sql::<Sqlite>(
+            T::TABLE_SQL,
+            T::COLUMNS,
+            chunk.len(),
+            T::ON_CONFLICT_SQL,
+        )?;
+        trace_sql!(&sql, dialect = "sqlite", batch_rows = chunk.len());
+
+        let mut params = ParamBatch::with_capacity(chunk.len() * col_count);
+        for entity in chunk {
+            entity.write_params(&mut params)?;
+        }
+        let refs = params.as_refs();
+
+        let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+        let affected = stmt.execute(refs.as_slice()).map_err(map_sqlite_err)?;
+        total_affected = total_affected.saturating_add(usize_to_u64(affected)?);
+    }
+
+    Ok(total_affected)
 }
 
-/// # fetch_all
-///
-/// Retrieves multiple records from the database based on a specific condition.
-///
-/// ## Parameters
-/// - `conn`: SQLite database connection
-/// - `entity`: Query parameter object (must implement SqlQuery, FromRow, and SqlParams traits)
-///
-/// ## Return Value
-/// - `Result<Vec<T>, Error>`: On success, returns a vector of records; on failure, returns Error
-///
-/// ## Example Usage
-///
-/// ```rust,no_run
-/// use rusqlite::{Connection, Result};
-/// use parsql_macros::{Queryable, FromRow, SqlParams};
-/// use parsql_sqlite::fetch_all;
-///
-/// fn main() -> Result<()> {
-///     // Create database connection
-///     let conn = Connection::open("test.db")?;
-///     conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, active INTEGER)", [])?;
-///     conn.execute("INSERT INTO users (id, name, email, active) VALUES (1, 'John', 'john@example.com', 1)", [])?;
-///     conn.execute("INSERT INTO users (id, name, email, active) VALUES (2, 'Jane', 'jane@example.com', 1)", [])?;
-///
-///     // Define a query
-///     #[derive(Queryable, FromRow, SqlParams)]
-///     #[table("users")]
-///     #[where_clause("active = ?")]
-///     pub struct GetActiveUsers {
-///         pub id: i64,
-///         pub name: String,
-///         pub email: String,
-///         pub active: i32,
-///     }
-///
-///     // Create query parameters (get all active users)
-///     let query = GetActiveUsers {
-///         id: 0,
-///         name: String::new(),
-///         email: String::new(),
-///         active: 1,
-///     };
-///
-///     // Execute query
-///     let users = fetch_all(&conn, &query)?;
-///     println!("Active users: {:?}", users);
-///     Ok(())
-/// }
-/// ```
-pub fn fetch_all<P, R>(conn: &rusqlite::Connection, params: &P) -> Result<Vec<R>, Error>
+/// Updates records and returns the number of affected rows.
+pub fn update<'p, T>(conn: &Connection, entity: &'p T) -> ParsqlResult<u64>
 where
-    P: SqlQuery<R> + SqlParams,
-    R: FromRow,
+    T: SqlCommand<Sqlite> + UpdateParams<dyn ToSql + 'p>,
 {
-    let sql = P::query();
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-SQLITE] Execute SQL: {}", sql);
+    let sql = T::SQL;
+    trace_sql!(sql, dialect = "sqlite");
+    let params = entity.params()?;
+    let refs = params.as_refs();
+    let mut stmt = conn.prepare_cached(sql).map_err(map_sqlite_err)?;
+    let affected = stmt.execute(refs.as_slice()).map_err(map_sqlite_err)?;
+    usize_to_u64(affected)
+}
+
+/// Updates records with `RETURNING` and decodes the returned row, returning
+/// [`ParsqlError::NotFound`] if zero rows matched.
+pub fn update_returning<'p, T>(conn: &Connection, entity: &'p T) -> ParsqlResult<T::Result>
+where
+    T: SqlQuery<Sqlite> + UpdateParams<dyn ToSql + 'p>,
+    T::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+{
+    update_returning_opt(conn, entity)?.ok_or(ParsqlError::NotFound)
+}
+
+/// Updates records with `RETURNING` and decodes an optional returned row (`Ok(None)` if zero rows
+/// matched).
+pub fn update_returning_opt<'p, T>(
+    conn: &Connection,
+    entity: &'p T,
+) -> ParsqlResult<Option<T::Result>>
+where
+    T: SqlQuery<Sqlite> + UpdateParams<dyn ToSql + 'p>,
+    T::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+{
+    let sql = T::SQL;
+    trace_sql!(sql, dialect = "sqlite");
+    let params = entity.params()?;
+    let refs = params.as_refs();
+    let mut stmt = conn.prepare_cached(sql).map_err(map_sqlite_err)?;
+    let mut rows = stmt.query(refs.as_slice()).map_err(map_sqlite_err)?;
+    if let Some(row) = rows.next().map_err(map_sqlite_err)? {
+        Ok(Some(T::Result::from_row(row)?))
+    } else {
+        Ok(None)
     }
+}
 
-    let query_params = params.params();
-    let param_refs: Vec<&dyn ToSql> = query_params.iter().map(|p| *p as &dyn ToSql).collect();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(param_refs.as_slice(), |row| R::from_row(row))?;
+/// Updates records and returns [`ParsqlError::Conflict`] when zero rows matched (optimistic lock).
+pub fn update_optimistic<'p, T>(conn: &Connection, entity: &'p T) -> ParsqlResult<()>
+where
+    T: SqlCommand<Sqlite> + UpdateParams<dyn ToSql + 'p>,
+{
+    let affected = update(conn, entity)?;
+    ParsqlError::require_affected(
+        affected,
+        "optimistic lock conflict: row version mismatch or row not found",
+    )
+}
 
+/// Deletes records and returns the number of affected rows.
+pub fn delete<'p, T>(conn: &Connection, entity: &'p T) -> ParsqlResult<u64>
+where
+    T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
+{
+    exec(conn, entity)
+}
+
+/// Fetches a single record, returning [`ParsqlError::NotFound`] if none matched.
+pub fn fetch<'p, P>(conn: &Connection, params: &'p P) -> ParsqlResult<P::Result>
+where
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+{
+    fetch_optional(conn, params)?.ok_or(ParsqlError::NotFound)
+}
+
+/// Fetches an optional single record (`Ok(None)` if no row matched).
+pub fn fetch_optional<'p, P>(conn: &Connection, params: &'p P) -> ParsqlResult<Option<P::Result>>
+where
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+{
+    let sql = P::SQL;
+    trace_sql!(sql, dialect = "sqlite");
+    let query_params = params.params()?;
+    let refs = query_params.as_refs();
+    let mut stmt = conn.prepare_cached(sql).map_err(map_sqlite_err)?;
+    let mut rows = stmt.query(refs.as_slice()).map_err(map_sqlite_err)?;
+    if let Some(row) = rows.next().map_err(map_sqlite_err)? {
+        Ok(Some(P::Result::from_row(row)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Fetches all matching records.
+pub fn fetch_all<'p, P>(conn: &Connection, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+where
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+{
+    let sql = P::SQL;
+    trace_sql!(sql, dialect = "sqlite");
+    let query_params = params.params()?;
+    let refs = query_params.as_refs();
+    let mut stmt = conn.prepare_cached(sql).map_err(map_sqlite_err)?;
+    let mut rows = stmt.query(refs.as_slice()).map_err(map_sqlite_err)?;
     let mut results = Vec::new();
-    for row in rows {
-        results.push(row?);
+    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+        results.push(P::Result::from_row(row)?);
     }
-
     Ok(results)
 }
 
-/// # get
-///
-/// Retrieves a single record from the database based on a specific condition.
-///
-/// # Deprecated
-/// This function has been renamed to `fetch`. Please use `fetch` instead.
-///
-/// ## Parameters
-/// - `conn`: SQLite database connection
-/// - `entity`: Query parameter object (must implement SqlQuery, FromRow, and SqlParams traits)
-///
-/// ## Return Value
-/// - `Result<T, Error>`: On success, returns the queried record; on failure, returns Error
-#[deprecated(
-    since = "0.3.7",
-    note = "Renamed to `fetch`. Please use `fetch` function instead."
-)]
-pub fn get<T: SqlQuery<T> + SqlParams, R>(
-    conn: &rusqlite::Connection,
-    entity: &T,
-) -> Result<R, Error>
+/// Executes a static query and decodes the first column of the first row as `P::Result`.
+pub fn fetch_scalar<'p, P>(conn: &Connection, params: &'p P) -> ParsqlResult<P::Result>
 where
-    T: SqlQuery<R> + SqlParams,
-    R: FromRow,
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    P::Result: FromSql,
 {
-    fetch(conn, entity)
+    fetch_scalar_opt(conn, params)?.ok_or(ParsqlError::NotFound)
 }
 
-/// # get_all
-///
-/// Retrieves multiple records from the database based on a specific condition.
-///
-/// # Deprecated
-/// This function has been renamed to `fetch_all`. Please use `fetch_all` instead.
-///
-/// ## Parameters
-/// - `conn`: SQLite database connection
-/// - `entity`: Query parameter object (must implement SqlQuery, FromRow, and SqlParams traits)
-///
-/// ## Return Value
-/// - `Result<Vec<T>, Error>`: On success, returns a vector of records; on failure, returns Error
-#[deprecated(
-    since = "0.3.7",
-    note = "Renamed to `fetch_all`. Please use `fetch_all` function instead."
-)]
-pub fn get_all<T: SqlQuery<T> + SqlParams, R>(
-    conn: &rusqlite::Connection,
-    entity: &T,
-) -> Result<Vec<R>, Error>
+/// Alias for [`fetch_optional`], matching [`fetch_scalar_opt`].
+pub fn fetch_one_opt<'p, P>(conn: &Connection, params: &'p P) -> ParsqlResult<Option<P::Result>>
 where
-    T: SqlQuery<R> + SqlParams,
-    R: FromRow,
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
 {
-    fetch_all(conn, entity)
+    fetch_optional(conn, params)
 }
 
-/// # select
-///
-/// Executes a custom SELECT query and maps the result to a model using a provided mapping function.
-///
-/// ## Parameters
-/// - `conn`: SQLite database connection
-/// - `entity`: Query parameter object (must implement SqlQuery and SqlParams traits)
-/// - `to_model`: Function to map a database row to your model type
-///
-/// ## Return Value
-/// - `Result<T, Error>`: On success, returns the mapped model; on failure, returns Error
-///
-/// ## Example Usage
-///
-/// ```rust,no_run
-/// use rusqlite::{Connection, Result, Row};
-/// use parsql_macros::{Queryable, SqlParams};
-/// use parsql_sqlite::select;
-///
-/// fn main() -> Result<()> {
-///     // Create database connection
-///     let conn = Connection::open("test.db")?;
-///     conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)", [])?;
-///     conn.execute("INSERT INTO users (id, name, email) VALUES (1, 'John', 'john@example.com')", [])?;
-///
-///     // Define your model
-///     #[derive(Debug)]
-///     pub struct User {
-///         pub id: i64,
-///         pub name: String,
-///         pub email: String,
-///     }
-///
-///     // Define a query
-///     #[derive(Queryable, SqlParams)]
-///     #[table("users")]
-///     #[where_clause("id = ?")]
-///     pub struct GetUser {
-///         pub id: i64,
-///     }
-///
-///     // Create query parameters
-///     let get_query = GetUser { id: 1 };
-///
-///     // Define row mapping function
-///     let to_user = |row: &Row| -> Result<User> {
-///         Ok(User {
-///             id: row.get(0)?,
-///             name: row.get(1)?,
-///             email: row.get(2)?,
-///         })
-///     };
-///
-///     // Execute query with custom mapping
-///     let user = select(&conn, &get_query, to_user)?;
-///     println!("User: {:?}", user);
-///     Ok(())
-/// }
-/// ```
-pub fn select<T: SqlQuery<T> + SqlParams, F, R>(
-    conn: &rusqlite::Connection,
-    entity: &T,
-    to_model: F,
-) -> Result<R, Error>
+/// Executes a static query and decodes an optional scalar (`P::Result`) from the first column of
+/// the first row (`Ok(None)` if no rows matched).
+pub fn fetch_scalar_opt<'p, P>(conn: &Connection, params: &'p P) -> ParsqlResult<Option<P::Result>>
 where
-    F: Fn(&Row) -> Result<R, Error>,
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    P::Result: FromSql,
 {
-    conn.select(entity, to_model)
+    let sql = P::SQL;
+    trace_sql!(sql, dialect = "sqlite");
+    let query_params = params.params()?;
+    let refs = query_params.as_refs();
+    let mut stmt = conn.prepare_cached(sql).map_err(map_sqlite_err)?;
+    let mut rows = stmt.query(refs.as_slice()).map_err(map_sqlite_err)?;
+    if let Some(row) = rows.next().map_err(map_sqlite_err)? {
+        decode_first_col(row).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
-/// # select_all
-///
-/// Executes a custom SELECT query and maps multiple results to models using a provided mapping function.
-///
-/// ## Parameters
-/// - `conn`: SQLite database connection
-/// - `entity`: Query parameter object (must implement SqlQuery and SqlParams traits)
-/// - `to_model`: Function to map a database row to your model type
-///
-/// ## Return Value
-/// - `Result<Vec<T>, Error>`: On success, returns a vector of mapped models; on failure, returns Error
-///
-/// ## Example Usage
-///
-/// ```rust,no_run
-/// use rusqlite::{Connection, Result, Row};
-/// use parsql_macros::{Queryable, SqlParams};
-/// use parsql_sqlite::select_all;
-///
-/// fn main() -> Result<()> {
-///     // Create database connection
-///     let conn = Connection::open("test.db")?;
-///     conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, state INTEGER)", [])?;
-///     conn.execute("INSERT INTO users (name, email, state) VALUES ('John', 'john@example.com', 1)", [])?;
-///     conn.execute("INSERT INTO users (name, email, state) VALUES ('Jane', 'jane@example.com', 1)", [])?;
-///
-///     // Define your model
-///     #[derive(Debug)]
-///     pub struct User {
-///         pub id: i64,
-///         pub name: String,
-///         pub email: String,
-///         pub state: i16,
-///     }
-///
-///     // Define a query
-///     #[derive(Queryable, SqlParams)]
-///     #[table("users")]
-///     #[where_clause("state = ?")]
-///     pub struct GetActiveUsers {
-///         pub state: i16,
-///     }
-///
-///     // Create query parameters
-///     let get_query = GetActiveUsers { state: 1 };
-///
-///     // Define row mapping function
-///     let to_user = |row: &Row| -> Result<User> {
-///         Ok(User {
-///             id: row.get(0)?,
-///             name: row.get(1)?,
-///             email: row.get(2)?,
-///             state: row.get(3)?,
-///         })
-///     };
-///
-///     // Execute query with custom mapping
-///     let users = select_all(&conn, &get_query, to_user)?;
-///     println!("Active users: {:?}", users);
-///     Ok(())
-/// }
-/// ```
-pub fn select_all<T: SqlQuery<T> + SqlParams, F, R>(
-    conn: &rusqlite::Connection,
-    entity: &T,
-    to_model: F,
-) -> Result<Vec<R>, Error>
+/// Executes a static query and returns `true` if at least one row matched.
+pub fn fetch_exists<'p, P>(conn: &Connection, params: &'p P) -> ParsqlResult<bool>
 where
-    F: Fn(&Row) -> Result<R, Error>,
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
 {
-    conn.select_all(entity, to_model)
+    let sql = P::SQL;
+    trace_sql!(sql, dialect = "sqlite");
+    let query_params = params.params()?;
+    let refs = query_params.as_refs();
+    let mut stmt = conn.prepare_cached(sql).map_err(map_sqlite_err)?;
+    let mut rows = stmt.query(refs.as_slice()).map_err(map_sqlite_err)?;
+    Ok(rows.next().map_err(map_sqlite_err)?.is_some())
+}
+
+/// Executes a runtime dynamic [`DynamicQuery`] (`#[derive(Filterable)]`).
+pub fn filter<'p, Q>(conn: &Connection, query: &'p Q) -> ParsqlResult<Vec<Q::Result>>
+where
+    Q: DynamicQuery<Sqlite, dyn ToSql + 'p>,
+    Q::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+{
+    let (sql, params) = query.build_query()?;
+    trace_sql!(&sql, dialect = "sqlite");
+    let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+    let mut rows = stmt.query(params.as_slice()).map_err(map_sqlite_err)?;
+    let mut results = Vec::new();
+    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+        results.push(Q::Result::from_row(row)?);
+    }
+    Ok(results)
+}
+
+/// Executes a `SELECT COUNT(*)` query derived from [`DynamicQuery`].
+pub fn count<'p, Q>(conn: &Connection, query: &'p Q) -> ParsqlResult<i64>
+where
+    Q: DynamicQuery<Sqlite, dyn ToSql + 'p>,
+{
+    let (sql, params) = query.build_count_query()?;
+    trace_sql!(&sql, dialect = "sqlite");
+    let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+    let mut rows = stmt.query(params.as_slice()).map_err(map_sqlite_err)?;
+    let row = rows
+        .next()
+        .map_err(map_sqlite_err)?
+        .ok_or(ParsqlError::NotFound)?;
+    decode_first_col(row)
+}
+
+/// Executes a `SELECT 1 ... LIMIT 1` existence check derived from [`DynamicQuery`].
+pub fn exists<'p, Q>(conn: &Connection, query: &'p Q) -> ParsqlResult<bool>
+where
+    Q: DynamicQuery<Sqlite, dyn ToSql + 'p>,
+{
+    let (sql, params) = query.build_exists_query()?;
+    trace_sql!(&sql, dialect = "sqlite");
+    let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+    let mut rows = stmt.query(params.as_slice()).map_err(map_sqlite_err)?;
+    Ok(rows.next().map_err(map_sqlite_err)?.is_some())
+}
+
+/// Executes a static query and maps a single row with `to_model`.
+pub fn select<'p, P, F, R>(conn: &Connection, params: &'p P, mut to_model: F) -> ParsqlResult<R>
+where
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    F: FnMut(&Row<'_>) -> ParsqlResult<R>,
+{
+    let sql = P::SQL;
+    trace_sql!(sql, dialect = "sqlite");
+    let query_params = params.params()?;
+    let refs = query_params.as_refs();
+    let mut stmt = conn.prepare_cached(sql).map_err(map_sqlite_err)?;
+    let mut rows = stmt.query(refs.as_slice()).map_err(map_sqlite_err)?;
+    let row = rows
+        .next()
+        .map_err(map_sqlite_err)?
+        .ok_or(ParsqlError::NotFound)?;
+    to_model(row)
+}
+
+/// Executes a static query and maps all rows with `to_model`.
+pub fn select_all<'p, P, F, R>(
+    conn: &Connection,
+    params: &'p P,
+    mut to_model: F,
+) -> ParsqlResult<Vec<R>>
+where
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    F: FnMut(&Row<'_>) -> ParsqlResult<R>,
+{
+    let sql = P::SQL;
+    trace_sql!(sql, dialect = "sqlite");
+    let query_params = params.params()?;
+    let refs = query_params.as_refs();
+    let mut stmt = conn.prepare_cached(sql).map_err(map_sqlite_err)?;
+    let mut rows = stmt.query(refs.as_slice()).map_err(map_sqlite_err)?;
+    let mut results = Vec::new();
+    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+        results.push(to_model(row)?);
+    }
+    Ok(results)
 }

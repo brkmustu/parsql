@@ -20,7 +20,13 @@ Cargo.lock
 .env.*
 
 #sqlite databases
+*.db
 *.db3
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
 .cursorrules
 .claude
 CLAUDE.md

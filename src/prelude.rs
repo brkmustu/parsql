@@ -1,109 +1,267 @@
-//! Prelude module for convenient imports
-//! 
-//! This module re-exports commonly used traits, macros and types to simplify usage of parsql.
-//! 
-//! # Example
-//! 
-//! ```rust,ignore
-//! use parsql::prelude::*;
-//! 
-//! #[derive(Queryable)]
-//! #[table("users")]
-//! #[where_clause("id = $")]
-//! pub struct GetUser {
-//!     pub id: i64,
-//!     pub name: String,
-//! }
-//! ```
+//! Prelude module for convenient imports.
+//!
+//! When a single backend feature is enabled (`sqlite`, `postgres`, `tokio-postgres`,
+//! `deadpool-postgres`, or `scramdb`), this module re-exports that backend's full
+//! `prelude::*`. When multiple backends are enabled simultaneously (for example under
+//! workspace feature unification), use the backend-specific preludes such as
+//! `parsql::sqlite::prelude::*`, `parsql::postgres::prelude::*`, or
+//! `parsql::scramdb::prelude::*`.
 
-// Priority order: deadpool-postgres > tokio-postgres > postgres > sqlite
-// This ensures that when multiple features are enabled, we use the most advanced one
+// Single-backend preludes (mutually exclusive feature combinations)
+#[cfg(all(
+    feature = "sqlite",
+    not(feature = "postgres"),
+    not(feature = "tokio-postgres"),
+    not(feature = "deadpool-postgres"),
+    not(feature = "scramdb")
+))]
+pub use parsql_sqlite::prelude::*;
 
-#[cfg(feature = "deadpool-postgres")]
-pub use parsql_deadpool_postgres::macros::{FromRow, Queryable, SqlParams, Insertable, Updateable, Deletable, UpdateParams};
+#[cfg(all(
+    feature = "postgres",
+    not(feature = "sqlite"),
+    not(feature = "tokio-postgres"),
+    not(feature = "deadpool-postgres"),
+    not(feature = "scramdb")
+))]
+pub use parsql_postgres::prelude::*;
 
-#[cfg(all(feature = "tokio-postgres", not(feature = "deadpool-postgres")))]
-pub use parsql_tokio_postgres::macros::{FromRow, Queryable, SqlParams, Insertable, Updateable, Deletable, UpdateParams};
+#[cfg(all(
+    feature = "tokio-postgres",
+    not(feature = "sqlite"),
+    not(feature = "postgres"),
+    not(feature = "deadpool-postgres"),
+    not(feature = "scramdb")
+))]
+pub use parsql_tokio_postgres::prelude::*;
 
-#[cfg(all(feature = "postgres", not(feature = "tokio-postgres"), not(feature = "deadpool-postgres")))]
-pub use parsql_postgres::macros::{FromRow, Queryable, SqlParams, Insertable, Updateable, Deletable, UpdateParams};
+#[cfg(all(
+    feature = "deadpool-postgres",
+    not(feature = "sqlite"),
+    not(feature = "postgres"),
+    not(feature = "tokio-postgres"),
+    not(feature = "scramdb")
+))]
+pub use parsql_deadpool_postgres::prelude::*;
 
-#[cfg(all(feature = "sqlite", not(feature = "postgres"), not(feature = "tokio-postgres"), not(feature = "deadpool-postgres")))]
-pub use parsql_sqlite::macros::{FromRow, Queryable, SqlParams, Insertable, Updateable, Deletable, UpdateParams};
+#[cfg(all(
+    feature = "scramdb",
+    not(feature = "sqlite"),
+    not(feature = "postgres"),
+    not(feature = "tokio-postgres"),
+    not(feature = "deadpool-postgres")
+))]
+pub use parsql_scramdb::prelude::*;
 
-// Re-export traits with both names - original for macros, and with Trait suffix for clarity
-#[cfg(feature = "deadpool-postgres")]
-pub use parsql_deadpool_postgres::traits::{
-    CrudOps, 
-    FromRow, FromRow as FromRowTrait, 
-    SqlParams, SqlParams as SqlParamsTrait, 
-    SqlQuery, 
-    SqlCommand, 
-    UpdateParams, UpdateParams as UpdateParamsTrait
+// Zero or multiple backends enabled: expose non-conflicting core + dialect-explicit items
+#[cfg(not(any(
+    all(
+        feature = "sqlite",
+        not(feature = "postgres"),
+        not(feature = "tokio-postgres"),
+        not(feature = "deadpool-postgres"),
+        not(feature = "scramdb")
+    ),
+    all(
+        feature = "postgres",
+        not(feature = "sqlite"),
+        not(feature = "tokio-postgres"),
+        not(feature = "deadpool-postgres"),
+        not(feature = "scramdb")
+    ),
+    all(
+        feature = "tokio-postgres",
+        not(feature = "sqlite"),
+        not(feature = "postgres"),
+        not(feature = "deadpool-postgres"),
+        not(feature = "scramdb")
+    ),
+    all(
+        feature = "deadpool-postgres",
+        not(feature = "sqlite"),
+        not(feature = "postgres"),
+        not(feature = "tokio-postgres"),
+        not(feature = "scramdb")
+    ),
+    all(
+        feature = "scramdb",
+        not(feature = "sqlite"),
+        not(feature = "postgres"),
+        not(feature = "tokio-postgres"),
+        not(feature = "deadpool-postgres")
+    )
+)))]
+pub use parsql_core;
+
+#[cfg(not(any(
+    all(
+        feature = "sqlite",
+        not(feature = "postgres"),
+        not(feature = "tokio-postgres"),
+        not(feature = "deadpool-postgres"),
+        not(feature = "scramdb")
+    ),
+    all(
+        feature = "postgres",
+        not(feature = "sqlite"),
+        not(feature = "tokio-postgres"),
+        not(feature = "deadpool-postgres"),
+        not(feature = "scramdb")
+    ),
+    all(
+        feature = "tokio-postgres",
+        not(feature = "sqlite"),
+        not(feature = "postgres"),
+        not(feature = "deadpool-postgres"),
+        not(feature = "scramdb")
+    ),
+    all(
+        feature = "deadpool-postgres",
+        not(feature = "sqlite"),
+        not(feature = "postgres"),
+        not(feature = "tokio-postgres"),
+        not(feature = "scramdb")
+    ),
+    all(
+        feature = "scramdb",
+        not(feature = "sqlite"),
+        not(feature = "postgres"),
+        not(feature = "tokio-postgres"),
+        not(feature = "deadpool-postgres")
+    )
+)))]
+pub use parsql_core::prelude::*;
+
+#[cfg(not(any(
+    all(
+        feature = "sqlite",
+        not(feature = "postgres"),
+        not(feature = "tokio-postgres"),
+        not(feature = "deadpool-postgres"),
+        not(feature = "scramdb")
+    ),
+    all(
+        feature = "postgres",
+        not(feature = "sqlite"),
+        not(feature = "tokio-postgres"),
+        not(feature = "deadpool-postgres"),
+        not(feature = "scramdb")
+    ),
+    all(
+        feature = "tokio-postgres",
+        not(feature = "sqlite"),
+        not(feature = "postgres"),
+        not(feature = "deadpool-postgres"),
+        not(feature = "scramdb")
+    ),
+    all(
+        feature = "deadpool-postgres",
+        not(feature = "sqlite"),
+        not(feature = "postgres"),
+        not(feature = "tokio-postgres"),
+        not(feature = "scramdb")
+    ),
+    all(
+        feature = "scramdb",
+        not(feature = "sqlite"),
+        not(feature = "postgres"),
+        not(feature = "tokio-postgres"),
+        not(feature = "deadpool-postgres")
+    )
+)))]
+pub use parsql_macros::{Deletable, Insertable, Queryable, SqlEnum, Updateable};
+
+#[cfg(all(
+    feature = "sqlite",
+    any(
+        feature = "postgres",
+        feature = "tokio-postgres",
+        feature = "deadpool-postgres",
+        feature = "scramdb"
+    )
+))]
+pub use parsql_macros::{
+    FilterableSqlite, FromRowSqlite, SqlParamsSqlite, UpdateParamsSqlite,
 };
 
-#[cfg(all(feature = "tokio-postgres", not(feature = "deadpool-postgres")))]
-pub use parsql_tokio_postgres::traits::{
-    CrudOps, 
-    FromRow, FromRow as FromRowTrait, 
-    SqlParams, SqlParams as SqlParamsTrait, 
-    SqlQuery, 
-    SqlCommand, 
-    UpdateParams, UpdateParams as UpdateParamsTrait
+#[cfg(all(
+    feature = "sqlite",
+    any(
+        feature = "postgres",
+        feature = "tokio-postgres",
+        feature = "deadpool-postgres",
+        feature = "scramdb"
+    )
+))]
+pub use parsql_sqlite::{
+    sql_exec as sql_exec_sqlite, sql_query as sql_query_sqlite, SqliteRow, SqliteToSql,
 };
 
-#[cfg(all(feature = "postgres", not(feature = "tokio-postgres"), not(feature = "deadpool-postgres")))]
-pub use parsql_postgres::traits::{
-    CrudOps, 
-    FromRow, FromRow as FromRowTrait, 
-    SqlParams, SqlParams as SqlParamsTrait, 
-    SqlQuery, 
-    SqlCommand, 
-    UpdateParams, UpdateParams as UpdateParamsTrait
+#[cfg(all(
+    any(
+        feature = "postgres",
+        feature = "tokio-postgres",
+        feature = "deadpool-postgres",
+        feature = "scramdb"
+    ),
+    any(
+        feature = "sqlite",
+        all(feature = "postgres", feature = "tokio-postgres"),
+        all(feature = "postgres", feature = "deadpool-postgres"),
+        all(feature = "postgres", feature = "scramdb"),
+        all(feature = "tokio-postgres", feature = "deadpool-postgres"),
+        all(feature = "tokio-postgres", feature = "scramdb"),
+        all(feature = "deadpool-postgres", feature = "scramdb")
+    )
+))]
+pub use parsql_macros::{
+    FilterablePostgres, FromRowPostgres, SqlParamsPostgres, UpdateParamsPostgres,
 };
 
-#[cfg(all(feature = "sqlite", not(feature = "postgres"), not(feature = "tokio-postgres"), not(feature = "deadpool-postgres")))]
-pub use parsql_sqlite::traits::{
-    CrudOps, 
-    FromRow, FromRow as FromRowTrait, 
-    SqlParams, SqlParams as SqlParamsTrait, 
-    SqlQuery, 
-    SqlCommand, 
-    UpdateParams, UpdateParams as UpdateParamsTrait
+#[cfg(all(
+    feature = "postgres",
+    any(
+        feature = "sqlite",
+        feature = "tokio-postgres",
+        feature = "deadpool-postgres",
+        feature = "scramdb"
+    )
+))]
+pub use parsql_postgres::{
+    sql_exec as sql_exec_postgres, sql_query as sql_query_postgres, PgRow, PgToSql,
 };
 
-// Re-export CRUD functions
-#[cfg(feature = "deadpool-postgres")]
-pub use parsql_deadpool_postgres::{insert, update, delete, fetch, fetch_all};
+#[cfg(all(
+    not(feature = "postgres"),
+    feature = "tokio-postgres",
+    any(
+        feature = "sqlite",
+        feature = "deadpool-postgres",
+        feature = "scramdb"
+    )
+))]
+pub use parsql_tokio_postgres::{
+    sql_exec as sql_exec_postgres, sql_query as sql_query_postgres, PgRow, PgToSql,
+};
 
-#[cfg(all(feature = "tokio-postgres", not(feature = "deadpool-postgres")))]
-pub use parsql_tokio_postgres::{insert, update, delete, fetch, fetch_all};
+#[cfg(all(
+    not(feature = "postgres"),
+    not(feature = "tokio-postgres"),
+    feature = "deadpool-postgres",
+    any(feature = "sqlite", feature = "scramdb")
+))]
+pub use parsql_deadpool_postgres::{
+    sql_exec as sql_exec_postgres, sql_query as sql_query_postgres, PgRow, PgToSql,
+};
 
-#[cfg(all(feature = "postgres", not(feature = "tokio-postgres"), not(feature = "deadpool-postgres")))]
-pub use parsql_postgres::{insert, update, delete, fetch, fetch_all};
-
-#[cfg(all(feature = "sqlite", not(feature = "postgres"), not(feature = "tokio-postgres"), not(feature = "deadpool-postgres")))]
-pub use parsql_sqlite::{insert, update, delete, fetch, fetch_all};
-
-// Re-export database types - always include all enabled ones with different names
-#[cfg(feature = "sqlite")]
-pub use rusqlite::{Row as SqliteRow, ToSql as SqliteToSql, Error as SqliteError, Result as SqliteResult, Connection, params};
-
-#[cfg(feature = "postgres")]
-pub use postgres::{Row as PostgresRow, types::ToSql as PostgresToSql, Error as PostgresError, Client as PostgresClient, NoTls as PostgresNoTls, Transaction as PostgresTransaction};
-
-#[cfg(any(feature = "tokio-postgres", feature = "deadpool-postgres"))]
-pub use tokio_postgres::{Row as TokioPostgresRow, types::ToSql as TokioPostgresToSql, Error as TokioPostgresError, Client as TokioPostgresClient, NoTls as TokioPostgresNoTls, Transaction as TokioPostgresTransaction};
-
-// For convenience, re-export the most commonly used types without prefixes based on active features
-#[cfg(feature = "deadpool-postgres")]
-pub use tokio_postgres::{Row, types::ToSql, Error, NoTls};
-
-#[cfg(all(feature = "tokio-postgres", not(feature = "deadpool-postgres")))]
-pub use tokio_postgres::{Row, types::ToSql, Error, Client, NoTls, Transaction};
-
-#[cfg(all(feature = "postgres", not(feature = "tokio-postgres"), not(feature = "deadpool-postgres")))]
-pub use postgres::{Row, types::ToSql, Error, Client, NoTls, Transaction};
-
-#[cfg(all(feature = "sqlite", not(feature = "postgres"), not(feature = "tokio-postgres"), not(feature = "deadpool-postgres")))]
-pub use rusqlite::{Row, ToSql, Error, Result, params as sql_params};
+#[cfg(all(
+    not(feature = "postgres"),
+    not(feature = "tokio-postgres"),
+    not(feature = "deadpool-postgres"),
+    feature = "scramdb",
+    feature = "sqlite"
+))]
+pub use parsql_scramdb::{
+    macros::{sql_exec as sql_exec_postgres, sql_query as sql_query_postgres},
+    PgRow, PgToSql,
+};

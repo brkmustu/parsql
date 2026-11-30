@@ -4,8 +4,8 @@
 
 use parsql_migrations::{
     prelude::*,
-    traits_v2::{Migration, MigrationConnection, MigrationRecord},
-    sqlite::SqliteMigrationConnection,
+    traits_simple::{Migration, MigrationConnection},
+    sqlite_simple::SqliteMigrationConnection,
 };
 use rusqlite::Connection;
 use tempfile::NamedTempFile;
@@ -90,6 +90,7 @@ fn test_sqlite_migrations() {
     assert_eq!(index_exists, 1);
     
     // Test migration status
+    let mut migration_conn = SqliteMigrationConnection::new(&mut conn);
     let status = runner.status(&mut migration_conn).unwrap();
     assert_eq!(status.len(), 2);
     assert!(status[0].applied);

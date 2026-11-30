@@ -1,144 +1,108 @@
-//! Help view component
+//! Help modal overlay displaying shortcuts and slash commands.
 
-use crossterm::event::{KeyCode, KeyEvent};
+use super::theme::ModernTheme;
 use ratatui::{
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    layout::Rect,
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
 
-pub struct HelpView {
+/// Popup modal listing keybindings and slash commands.
+pub struct HelpDialog {
     scroll: u16,
 }
 
-impl HelpView {
-    pub fn new() -> Self {
+impl HelpDialog {
+    #[must_use]
+    pub const fn new() -> Self {
         Self { scroll: 0 }
     }
-    
-    pub fn handle_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                if self.scroll > 0 {
-                    self.scroll -= 1;
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.scroll += 1;
-            }
-            KeyCode::PageUp => {
-                self.scroll = self.scroll.saturating_sub(10);
-            }
-            KeyCode::PageDown => {
-                self.scroll += 10;
-            }
-            _ => {}
-        }
+
+    pub fn scroll_up(&mut self) {
+        self.scroll = self.scroll.saturating_sub(2);
     }
-    
+
+    pub fn scroll_down(&mut self) {
+        self.scroll = self.scroll.saturating_add(2);
+    }
+
     pub fn render(&self, f: &mut Frame, area: Rect) {
-        // Create centered popup
-        let popup_area = centered_rect(80, 90, area);
-        
-        // Clear the area and draw popup background
+        let popup_area = centered_rect(76, 80, area);
         f.render_widget(Clear, popup_area);
-        
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),  // Title
-                Constraint::Min(10),    // Content
-            ])
-            .split(popup_area);
-        
-        // Title
-        let title = Paragraph::new("Parsql CLI - Help")
-            .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
-            .alignment(Alignment::Center)
-            .block(Block::default().borders(Borders::TOP | Borders::LEFT | Borders::RIGHT));
-        f.render_widget(title, chunks[0]);
-        
-        // Help content
-        let help_text = vec![
-            Line::from(vec![Span::styled("Navigation", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))]),
+
+        let lines = vec![
+            section("Navigation & Views"),
+            row("1 / 2 / 3 / 4", "Switch view: Migrations, Schema Browser, DDL Lint, Output Log"),
+            row("Up/Down, j/k", "Move selection in active view"),
+            row("u / d", "Switch split SQL preview between UP and DOWN scripts"),
+            row("PgUp / PgDn", "Scroll SQL preview or schema table details"),
+            row("r", "Refresh active view (Status / Schema / Lint)"),
+            row("m", "Run pending migrations"),
+            row("e", "Open selected migration .up.sql in $EDITOR"),
+            row("/", "Enter command mode (Tab autocompletes)"),
+            row("? / F1", "Toggle this help dialog"),
+            row("q / Ctrl+C", "Quit"),
             Line::from(""),
-            Line::from("  ↑/k         Move up"),
-            Line::from("  ↓/j         Move down"),
-            Line::from("  Enter       Select/Open"),
-            Line::from("  Tab         Switch view"),
-            Line::from("  ESC/q       Go back / Close"),
-            Line::from("  Ctrl+q      Quit application"),
-            Line::from(""),
-            Line::from(vec![Span::styled("Commands (press / to enter command mode)", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))]),
-            Line::from(""),
-            Line::from("  /help       Show this help"),
-            Line::from("  /quit       Exit the application"),
-            Line::from("  /connect    Connect to database"),
-            Line::from("  /create     Create new migration"),
-            Line::from("  /run        Run pending migrations"),
-            Line::from("  /rollback   Rollback to version"),
-            Line::from("  /status     Show migration status"),
-            Line::from("  /validate   Validate migrations"),
-            Line::from("  /list       List migrations"),
-            Line::from("  /logs       Show application logs"),
-            Line::from("  /config     Show configuration"),
-            Line::from("  /refresh    Refresh migration data"),
-            Line::from(""),
-            Line::from(vec![Span::styled("Migration List Shortcuts", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))]),
-            Line::from(""),
-            Line::from("  r           Refresh list"),
-            Line::from("  a           Run all pending migrations"),
-            Line::from(""),
-            Line::from(vec![Span::styled("Migration Detail Shortcuts", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))]),
-            Line::from(""),
-            Line::from("  r           Run this migration"),
-            Line::from("  b           Rollback to before this migration"),
-            Line::from(""),
-            Line::from(vec![Span::styled("Command Input Mode", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))]),
-            Line::from(""),
-            Line::from("  Tab         Complete suggestion"),
-            Line::from("  ↑/↓         Navigate suggestions"),
-            Line::from("  Enter       Execute command"),
-            Line::from("  ESC         Cancel command"),
-            Line::from(""),
-            Line::from(vec![Span::styled("Tips", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))]),
-            Line::from(""),
-            Line::from("• Type '/' to quickly access commands"),
-            Line::from("• Commands support auto-completion"),
-            Line::from("• Use Tab to switch between different views"),
-            Line::from("• All data is automatically refreshed after operations"),
+            section("Slash Commands"),
+            row("/status", "Refresh migration list and DB status"),
+            row("/run [ver|--dry]", "Apply pending migrations (up to optional version or dry-run)"),
+            row("/rollback <ver>", "Rollback applied migrations down to <ver> (supports --dry)"),
+            row("/create <name>", "Create new migration (/create <name> [sql|rust])"),
+            row("/lint [dialect]", "Run DDL safety linter (postgres, sqlite, generic)"),
+            row("/schema", "Introspect live database schema and open Schema Browser"),
+            row("/profile <name>", "Switch active parsql.toml configuration profile"),
+            row("/connect <url>", "Connect to a PostgreSQL or SQLite URL"),
+            row("/clear", "Clear output log"),
+            row("/quit", "Exit TUI"),
         ];
-        
-        let help_content = Paragraph::new(help_text)
-            .block(Block::default()
-                .borders(Borders::BOTTOM | Borders::LEFT | Borders::RIGHT)
-                .title("Press ESC or q to close"))
+
+        let help = Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(" Parsql TUI v2 Help (Esc / ? / q to close) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(ModernTheme::BORDER_FOCUSED))
+                    .style(Style::default().bg(ModernTheme::BG_PRIMARY)),
+            )
             .wrap(Wrap { trim: true })
             .scroll((self.scroll, 0));
-        
-        f.render_widget(help_content, chunks[1]);
+
+        f.render_widget(help, popup_area);
     }
 }
 
-/// Helper function to create centered rect
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(r);
+fn section(title: &str) -> Line<'_> {
+    Line::from(Span::styled(
+        title,
+        Style::default()
+            .fg(ModernTheme::ACCENT_PRIMARY)
+            .add_modifier(Modifier::BOLD),
+    ))
+}
 
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(popup_layout[1])[1]
+fn row<'a>(key: &'a str, desc: &'a str) -> Line<'a> {
+    Line::from(vec![
+        Span::styled(
+            format!("  {key:<18} "),
+            Style::default()
+                .fg(ModernTheme::ACCENT_WARNING)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(desc, Style::default().fg(ModernTheme::TEXT_PRIMARY)),
+    ])
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let width = r.width.saturating_mul(percent_x) / 100;
+    let height = r.height.saturating_mul(percent_y) / 100;
+    let x = r.x.saturating_add(r.width.saturating_sub(width) / 2);
+    let y = r.y.saturating_add(r.height.saturating_sub(height) / 2);
+    Rect {
+        x,
+        y,
+        width: width.max(20).min(r.width),
+        height: height.max(10).min(r.height),
+    }
 }

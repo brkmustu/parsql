@@ -1,261 +1,257 @@
-use crate::{log_message, number_where_clause_params, query_builder, SqlParamCounter};
 use proc_macro::TokenStream;
+use proc_macro2::Span;
 use quote::quote;
-use syn::{parse_macro_input, Data, DeriveInput, Fields};
+use syn::{parse_macro_input, DeriveInput, Type};
 
-pub fn derive_queryable_impl(input: TokenStream) -> TokenStream {
+use crate::ident::{
+    collect_field_infos, get_multi_lit_str_attrs, get_optional_result_type_attr,
+    get_optional_u64_attr, get_required_lit_str_attr, get_single_lit_str_attr, quote_ident,
+    quote_table_ref,
+};
+use crate::tokenizer::{tokenize_clause, ParamRegistry};
+
+pub(crate) fn derive_queryable_impl(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
+    match expand_queryable(&input) {
+        Ok(ts) => ts.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+fn expand_queryable(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let struct_name = &input.ident;
+    let struct_span = struct_name.span();
+    let fields = collect_field_infos(input)?;
+    let field_names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
 
-    // Extract result_type attribute if present
-    let result_type = input
-        .attrs
-        .iter()
-        .find(|attr| attr.path().is_ident("result_type"))
-        .map(|attr| {
-            attr.parse_args::<syn::LitStr>()
-                .expect("Expected a string literal for result_type")
-                .value()
-        });
+    let (table_raw, table_span) = get_required_lit_str_attr(&input.attrs, "table", struct_span)?;
+    let table_sql = quote_table_ref(&table_raw).map_err(|e| syn::Error::new(table_span, e))?;
 
-    // If result_type is not provided, use the struct itself
-    let result_type_ident = if let Some(result_type_str) = result_type {
-        syn::Ident::new(&result_type_str, struct_name.span())
+    let parsed_result = get_optional_result_type_attr(&input.attrs)?;
+    let has_custom_result = parsed_result.is_some();
+    let result_ty: Type = if let Some((ty, _)) = parsed_result {
+        ty
     } else {
-        struct_name.clone()
+        syn::parse_quote!(#struct_name)
     };
 
-    // Table name and column extraction
-    let table = input
+    let explicit_select = get_single_lit_str_attr(&input.attrs, "select")?;
+    let select_columns_attr = input
         .attrs
         .iter()
-        .find(|attr| attr.path().is_ident("table"))
-        .expect("Missing `#[table = \"...\"]` attribute")
-        .parse_args::<syn::LitStr>()
-        .expect("Expected a string literal for table name")
-        .value();
+        .any(|attr| attr.path().is_ident("select_columns"));
+    let use_has_columns =
+        select_columns_attr || explicit_select.as_ref().is_some_and(|(s, _)| s.trim() == ":cols");
 
-    // Get the optional where_clause attribute
-    let where_clause = input
-        .attrs
-        .iter()
-        .find(|attr| attr.path().is_ident("where_clause"))
-        .map(|attr| {
-            attr.parse_args::<syn::LitStr>()
-                .expect("Expected a string literal for where_clause")
-                .value()
-        });
+    if select_columns_attr && explicit_select.is_some() {
+        return Err(syn::Error::new(
+            struct_span,
+            "`#[select_columns]` cannot be combined with `#[select(\"...\")]`",
+        ));
+    }
 
-    let fields = if let Data::Struct(data) = &input.data {
-        if let Fields::Named(fields) = &data.fields {
-            fields
-                .named
-                .iter()
-                .map(|f| f.ident.as_ref().unwrap().to_string())
-                .collect::<Vec<_>>()
-        } else {
-            panic!("Queryable can only be derived for structs with named fields");
-        }
+    let has_custom_select = explicit_select.is_some() || select_columns_attr;
+    let select_clause = if use_has_columns {
+        ":cols".to_string()
+    } else if let Some((sel, _)) = explicit_select {
+        sel
+    } else if has_custom_result {
+        "*".to_string()
     } else {
-        panic!("Queryable can only be derived for structs");
-    };
-
-    let joins: Vec<String> = input
-        .attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("join"))
-        .map(|attr| {
-            attr.parse_args::<syn::LitStr>()
-                .expect("Expected a string literal for join")
-                .value()
-        })
-        .collect();
-
-    let tables = table.to_string();
-
-    // SQL parametrelerinin numaralandırması için SqlParamCounter kullanıyoruz
-    // Bu sayede tüm parametreler her zaman 1'den başlayacak ve tutarlı şekilde artacak
-    let mut param_counter = SqlParamCounter::new();
-
-    // WHERE cümlesini numaralandır
-    let adjusted_where_clause = where_clause
-        .map(|clause| number_where_clause_params(&clause, &mut param_counter))
-        .unwrap_or_else(|| "".to_string());
-
-    // Get the optional select attribute
-    let select = input
-        .attrs
-        .iter()
-        .find(|attr| attr.path().is_ident("select"))
-        .map(|attr| {
-            attr.parse_args::<syn::LitStr>()
-                .expect("Expected a string literal for select")
-                .value()
-        });
-
-    // If select is not defined, use all fields
-    let select = select.unwrap_or_else(|| {
         fields
             .iter()
-            .map(|f| f.as_str())
-            .collect::<Vec<_>>()
+            .map(|f| quote_ident(&f.column))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| syn::Error::new(struct_span, e))?
             .join(", ")
-    });
-
-    // Get the optional group_by attribute
-    let group_by = input
-        .attrs
-        .iter()
-        .find(|attr| attr.path().is_ident("group_by"))
-        .map(|attr| {
-            attr.parse_args::<syn::LitStr>()
-                .expect("Expected a string literal for group_by")
-                .value()
-        });
-
-    // Get the optional having attribute
-    let having = input
-        .attrs
-        .iter()
-        .find(|attr| attr.path().is_ident("having"))
-        .map(|attr| {
-            attr.parse_args::<syn::LitStr>()
-                .expect("Expected a string literal for having")
-                .value()
-        });
-
-    // HAVING cümlesi para counter'ın mevcut değerinden devam eder
-    // Böylece WHERE cümlesindeki son parametreden sonraki parametreler kullanılır
-    let adjusted_having_clause = having
-        .as_ref()
-        .map(|clause| number_where_clause_params(clause, &mut param_counter))
-        .unwrap_or_else(|| "".to_string());
-
-    // Get the optional order_by attribute
-    let order_by = input
-        .attrs
-        .iter()
-        .find(|attr| attr.path().is_ident("order_by"))
-        .map(|attr| {
-            attr.parse_args::<syn::LitStr>()
-                .expect("Expected a string literal for order_by")
-                .value()
-        });
-
-    // Get the optional distinct attribute
-    let distinct = input
-        .attrs
-        .iter()
-        .find(|attr| attr.path().is_ident("distinct"))
-        .is_some();
-    
-    // Get distinct columns if specified
-    let distinct_columns = input
-        .attrs
-        .iter()
-        .find(|attr| attr.path().is_ident("distinct"))
-        .and_then(|attr| {
-            attr.parse_args::<syn::LitStr>()
-                .ok()
-                .map(|lit| lit.value())
-        });
-
-    let mut builder = query_builder::SafeQueryBuilder::new();
-
-    builder.add_keyword("SELECT");
-    
-    // Add DISTINCT if present
-    if distinct {
-        if let Some(columns) = &distinct_columns {
-            // DISTINCT ON (columns) - PostgreSQL specific
-            builder.add_keyword("DISTINCT ON");
-            builder.add_raw(&format!("({})", columns));
-        } else {
-            // Simple DISTINCT
-            builder.add_keyword("DISTINCT");
-        }
-    }
-    
-    builder.add_raw(&select);
-    builder.add_keyword("FROM");
-    builder.add_identifier(&tables);
-
-    // Add join expressions separately and place a space around each one
-    for join in joins {
-        builder.add_raw(&format!(" {} ", join.trim()));
-    }
-
-    if !adjusted_where_clause.is_empty() {
-        builder.add_keyword("WHERE");
-        builder.add_raw(&adjusted_where_clause);
-    }
-
-    // Add GROUP BY clause
-    if let Some(group_by_clause) = group_by {
-        builder.add_keyword("GROUP BY");
-        builder.add_raw(&group_by_clause);
-    }
-
-    // HAVING cümlesi
-    if let Some(_) = having {
-        builder.add_keyword("HAVING");
-        builder.add_raw(&adjusted_having_clause);
-    }
-
-    // Add ORDER BY clause
-    if let Some(order_by_clause) = order_by {
-        builder.add_keyword("ORDER BY");
-        builder.add_raw(&order_by_clause);
-    }
-
-    // Add LIMIT clause
-    let limit = input
-        .attrs
-        .iter()
-        .find(|attr| attr.path().is_ident("limit"))
-        .map(|attr| {
-            attr.parse_args::<syn::LitInt>()
-                .expect("Expected an integer literal for limit")
-                .base10_parse::<u64>()
-                .expect("Failed to parse limit value as an integer")
-        });
-
-    if let Some(limit_value) = limit {
-        builder.add_keyword("LIMIT");
-        builder.add_raw(&limit_value.to_string());
-    }
-
-    // Add OFFSET clause
-    let offset = input
-        .attrs
-        .iter()
-        .find(|attr| attr.path().is_ident("offset"))
-        .map(|attr| {
-            attr.parse_args::<syn::LitInt>()
-                .expect("Expected an integer literal for offset")
-                .base10_parse::<u64>()
-                .expect("Failed to parse offset value as an integer")
-        });
-
-    if let Some(offset_value) = offset {
-        builder.add_keyword("OFFSET");
-        builder.add_raw(&offset_value.to_string());
-    }
-
-    let safe_query = builder.build();
-
-    // Log mesajlarını PARSQL_TRACE kontrolü ile yazdır
-    log_message(&format!("Generated SQL Query: {}", safe_query));
-    log_message(&format!("Total param count: {}", param_counter.count()));
-
-    // Generate SqlQuery implementation with generic type parameter
-    let expanded = quote! {
-        impl SqlQuery<#result_type_ident> for #struct_name {
-            fn query() -> String {
-                #safe_query.to_string()
-            }
-        }
     };
 
-    TokenStream::from(expanded)
+    let joins = get_multi_lit_str_attrs(&input.attrs, "join")?;
+    let where_clause = get_single_lit_str_attr(&input.attrs, "where_clause")?;
+
+    let schema_tracker = crate::schema_check::validate_queryable(
+        &table_raw,
+        &select_clause,
+        !joins.is_empty(),
+        has_custom_select,
+        &fields,
+        where_clause.as_ref().map(|(s, _)| s.as_str()),
+        table_span,
+    )?;
+    let group_by = get_single_lit_str_attr(&input.attrs, "group_by")?;
+    let having = get_single_lit_str_attr(&input.attrs, "having")?;
+    let order_by = get_single_lit_str_attr(&input.attrs, "order_by")?;
+    let limit = get_optional_u64_attr(&input.attrs, "limit")?;
+    let offset = get_optional_u64_attr(&input.attrs, "offset")?;
+
+    let distinct_attr = input
+        .attrs
+        .iter()
+        .find(|attr| attr.path().is_ident("distinct"));
+    let distinct_cols: Option<String> = if let Some(attr) = distinct_attr {
+        match &attr.meta {
+            syn::Meta::Path(_) => None,
+            syn::Meta::List(_) => Some(attr.parse_args::<syn::LitStr>()?.value()),
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "expected `#[distinct]` or `#[distinct(\"col1, col2\")]`",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut registry = ParamRegistry::new(1);
+
+    let tokenized_where = if let Some((clause, span)) = where_clause {
+        let trimmed = clause.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(tokenize_clause(trimmed, &field_names, &mut registry, span)?)
+        }
+    } else {
+        None
+    };
+
+    let tokenized_having = if let Some((clause, span)) = having {
+        let trimmed = clause.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(tokenize_clause(trimmed, &field_names, &mut registry, span)?)
+        }
+    } else {
+        None
+    };
+
+    let mut pg_prefix = String::with_capacity(64);
+    let mut sq_prefix = String::with_capacity(64);
+    pg_prefix.push_str("SELECT ");
+    sq_prefix.push_str("SELECT ");
+
+    if distinct_attr.is_some() {
+        if let Some(cols) = &distinct_cols {
+            pg_prefix.push_str("DISTINCT ON (");
+            pg_prefix.push_str(cols.trim());
+            pg_prefix.push_str(") ");
+            sq_prefix.push_str("DISTINCT ");
+        } else {
+            pg_prefix.push_str("DISTINCT ");
+            sq_prefix.push_str("DISTINCT ");
+        }
+    }
+
+    let mut pg_suffix = String::with_capacity(192);
+    let mut sq_suffix = String::with_capacity(192);
+    pg_suffix.push_str(" FROM ");
+    sq_suffix.push_str(" FROM ");
+    pg_suffix.push_str(&table_sql);
+    sq_suffix.push_str(&table_sql);
+
+    for (join, _) in &joins {
+        let j = join.trim();
+        if !j.is_empty() {
+            pg_suffix.push(' ');
+            pg_suffix.push_str(j);
+            sq_suffix.push(' ');
+            sq_suffix.push_str(j);
+        }
+    }
+
+    if let Some(w) = &tokenized_where {
+        pg_suffix.push_str(" WHERE ");
+        pg_suffix.push_str(&w.postgres);
+        sq_suffix.push_str(" WHERE ");
+        sq_suffix.push_str(&w.sqlite);
+    }
+
+    if let Some((gb, _)) = &group_by {
+        let gb = gb.trim();
+        if !gb.is_empty() {
+            pg_suffix.push_str(" GROUP BY ");
+            pg_suffix.push_str(gb);
+            sq_suffix.push_str(" GROUP BY ");
+            sq_suffix.push_str(gb);
+        }
+    }
+
+    if let Some(h) = &tokenized_having {
+        pg_suffix.push_str(" HAVING ");
+        pg_suffix.push_str(&h.postgres);
+        sq_suffix.push_str(" HAVING ");
+        sq_suffix.push_str(&h.sqlite);
+    }
+
+    if let Some((ob, _)) = &order_by {
+        let ob = ob.trim();
+        if !ob.is_empty() {
+            pg_suffix.push_str(" ORDER BY ");
+            pg_suffix.push_str(ob);
+            sq_suffix.push_str(" ORDER BY ");
+            sq_suffix.push_str(ob);
+        }
+    }
+
+    if let Some(lim) = limit {
+        use std::fmt::Write as _;
+        let _ = write!(pg_suffix, " LIMIT {lim}");
+        let _ = write!(sq_suffix, " LIMIT {lim}");
+    }
+
+    if let Some(off) = offset {
+        use std::fmt::Write as _;
+        let _ = write!(pg_suffix, " OFFSET {off}");
+        let _ = write!(sq_suffix, " OFFSET {off}");
+    }
+
+    let _ = Span::call_site();
+    let core_path = crate::crate_path::resolve_core_path();
+    let (impl_generics, ty_generics, where_generics) = input.generics.split_for_impl();
+
+    let (pg_sql_expr, sq_sql_expr) = if use_has_columns {
+        let pg_expr = quote! {{
+            const __PARSQL_SQL_LEN: usize = #pg_prefix.len()
+                + <#result_ty as #core_path::traits::HasColumns>::COLUMNS.len()
+                + #pg_suffix.len();
+            const __PARSQL_SQL_BUF: #core_path::query::ConstSqlBuf<__PARSQL_SQL_LEN> =
+                #core_path::query::ConstSqlBuf::new()
+                    .push_str(#pg_prefix)
+                    .push_str(<#result_ty as #core_path::traits::HasColumns>::COLUMNS)
+                    .push_str(#pg_suffix);
+            __PARSQL_SQL_BUF.as_str()
+        }};
+        let sq_expr = quote! {{
+            const __PARSQL_SQL_LEN: usize = #sq_prefix.len()
+                + <#result_ty as #core_path::traits::HasColumns>::COLUMNS.len()
+                + #sq_suffix.len();
+            const __PARSQL_SQL_BUF: #core_path::query::ConstSqlBuf<__PARSQL_SQL_LEN> =
+                #core_path::query::ConstSqlBuf::new()
+                    .push_str(#sq_prefix)
+                    .push_str(<#result_ty as #core_path::traits::HasColumns>::COLUMNS)
+                    .push_str(#sq_suffix);
+            __PARSQL_SQL_BUF.as_str()
+        }};
+        (pg_expr, sq_expr)
+    } else {
+        let sel = select_clause.trim();
+        let pg_full = format!("{pg_prefix}{sel}{pg_suffix}");
+        let sq_full = format!("{sq_prefix}{sel}{sq_suffix}");
+        (quote!(#pg_full), quote!(#sq_full))
+    };
+
+    Ok(quote! {
+        #schema_tracker
+        impl #impl_generics #core_path::traits::SqlQuery<#core_path::dialect::Postgres> for #struct_name #ty_generics #where_generics {
+            type Result = #result_ty;
+            const SQL: &'static str = #pg_sql_expr;
+        }
+
+        impl #impl_generics #core_path::traits::SqlQuery<#core_path::dialect::Sqlite> for #struct_name #ty_generics #where_generics {
+            type Result = #result_ty;
+            const SQL: &'static str = #sq_sql_expr;
+        }
+    })
 }

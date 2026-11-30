@@ -1,17 +1,16 @@
-//! SQLite Example for Parsql
-//! 
-//! This example demonstrates all features of parsql-sqlite:
-//! - Basic CRUD operations
-//! - Extension methods
-//! - Transaction support
-//! - Complex queries
-//! - Prelude usage
+//! SQLite Example for Parsql v0.6.0
+//!
+//! Demonstrates:
+//! - Static CRUD with `:param` placeholders and separated `#[result(User)]`
+//! - `UPSERT` (`#[on_conflict(...)]`) and batch `insert_many`
+//! - Runtime dynamic `#[derive(Filterable)]` with `Option<T>`, `SortSpec`, and `Pagination`
+//! - Transactions via `CrudOps`
 
 use anyhow::Result;
-use parsql::prelude::*;
+use parsql::sqlite::prelude::*;
 
-// Define our models using derive macros
-#[derive(Debug, Clone)]
+#[derive(FromRow, Debug, Clone)]
+#[allow(dead_code)]
 struct User {
     id: i64,
     name: String,
@@ -19,7 +18,6 @@ struct User {
     active: bool,
 }
 
-// Model for inserting users
 #[derive(Insertable, SqlParams)]
 #[table("users")]
 struct InsertUser {
@@ -28,292 +26,224 @@ struct InsertUser {
     active: bool,
 }
 
-// Model for querying a single user by ID
-#[derive(Queryable, FromRow, SqlParams, Debug)]
+#[derive(Insertable, SqlParams)]
 #[table("users")]
-#[where_clause("id = ?")]
+#[on_conflict("email", do_update = "name, active")]
+struct UpsertUser {
+    name: String,
+    email: String,
+    active: bool,
+}
+
+#[derive(Queryable, SqlParams)]
+#[table("users")]
+#[result(User)]
+#[where_clause("id = :id")]
 struct GetUserById {
     id: i64,
-    name: String,
-    email: String,
-    active: bool,
 }
 
-// Model for querying all active users
-#[derive(Queryable, FromRow, SqlParams, Debug)]
+#[derive(Queryable, SqlParams)]
 #[table("users")]
-#[where_clause("active = ?")]
-struct GetActiveUsers {
+#[result(User)]
+#[where_clause("(name LIKE :q OR email LIKE :q) AND active = :active")]
+struct SearchUsers {
+    q: String,
     active: bool,
-    id: i64,
-    name: String,
-    email: String,
 }
 
-// Model for updating user information
 #[derive(Updateable, UpdateParams)]
 #[table("users")]
 #[update("name, email")]
-#[where_clause("id = ?")]
+#[where_clause("id = :id")]
 struct UpdateUser {
     id: i64,
     name: String,
     email: String,
 }
 
-// Model for deleting a user
 #[derive(Deletable, SqlParams)]
 #[table("users")]
-#[where_clause("id = ?")]
+#[where_clause("id = :id")]
 struct DeleteUser {
     id: i64,
 }
 
-// Complex query example with JOIN
-#[derive(Queryable, FromRow, SqlParams, Debug)]
-#[table("users u")]
-#[select("u.id, u.name, u.email, COUNT(p.id) as post_count")]
-#[join("LEFT JOIN posts p ON u.id = p.user_id")]
-#[where_clause("u.active = ?")]
-#[group_by("u.id, u.name, u.email")]
-#[order_by("post_count DESC")]
-struct GetUserWithPostCount {
-    active: bool,
+#[derive(Filterable, Default)]
+#[table("users")]
+#[result(User)]
+#[order_by_allowed("id", "name", "email")]
+#[default_order_by("id ASC")]
+struct UserFilter {
+    #[filter(op = "ilike")]
+    name: Option<String>,
+    #[filter(op = "eq")]
+    active: Option<bool>,
+    #[sort]
+    sort: Option<SortSpec>,
+    #[paginate]
+    page: Option<Pagination>,
+}
+
+#[derive(FromRow, Debug)]
+#[allow(dead_code)]
+struct UserPostCount {
     id: i64,
     name: String,
     email: String,
     post_count: i64,
 }
 
-fn main() -> Result<()> {
-    // Enable SQL tracing if needed
-    // std::env::set_var("PARSQL_TRACE", "1");
+#[derive(Queryable, SqlParams)]
+#[table("users u")]
+#[result(UserPostCount)]
+#[select("u.id, u.name, u.email, COUNT(p.id) as post_count")]
+#[join("LEFT JOIN posts p ON u.id = p.user_id")]
+#[where_clause("u.active = :active")]
+#[group_by("u.id, u.name, u.email")]
+#[order_by("post_count DESC")]
+struct GetUserWithPostCount {
+    active: bool,
+}
 
-    // Create an in-memory SQLite database
+fn main() -> Result<()> {
     let mut conn = Connection::open_in_memory()?;
-    
-    // Create tables
     create_tables(&conn)?;
-    
-    // Demonstrate function-based approach
-    println!("=== Function-based Approach ===");
-    demo_function_approach(&conn)?;
-    
-    // Demonstrate extension methods
-    println!("\n=== Extension Methods Approach ===");
-    demo_extension_methods(&conn)?;
-    
-    // Demonstrate transactions
-    println!("\n=== Transaction Example ===");
+
+    println!("=== Batch Insert & Upsert ===");
+    demo_batch_and_upsert(&conn)?;
+
+    println!("\n=== Static CRUD & Named Params ===");
+    demo_crud(&conn)?;
+
+    println!("\n=== Dynamic Filterable Query ===");
+    demo_filterable(&conn)?;
+
+    println!("\n=== Transactions ===");
     demo_transactions(&mut conn)?;
-    
-    // Demonstrate complex queries
-    println!("\n=== Complex Query Example ===");
+
+    println!("\n=== Complex Join Query ===");
     demo_complex_queries(&conn)?;
-    
+
     Ok(())
 }
 
 fn create_tables(conn: &Connection) -> Result<()> {
-    // Create users table
-    conn.execute(
-        "CREATE TABLE users (
+    conn.execute_batch(
+        "
+        CREATE TABLE users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
             email TEXT NOT NULL UNIQUE,
             active BOOLEAN NOT NULL DEFAULT 1
-        )",
-        [],
-    )?;
-    
-    // Create posts table for complex query example
-    conn.execute(
-        "CREATE TABLE posts (
+        );
+        CREATE TABLE posts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL REFERENCES users(id),
             title TEXT NOT NULL,
-            content TEXT,
-            FOREIGN KEY (user_id) REFERENCES users (id)
-        )",
-        [],
+            content TEXT
+        );
+        ",
     )?;
-    
-    println!("Tables created successfully");
     Ok(())
 }
 
-fn demo_function_approach(conn: &Connection) -> Result<()> {
-    // Import function-based CRUD operations
-    use parsql::sqlite::{insert, fetch, fetch_all};
-    
-    // Insert users using function approach
-    let user1 = InsertUser {
-        name: "Alice Johnson".to_string(),
-        email: "alice@example.com".to_string(),
+fn demo_batch_and_upsert(conn: &Connection) -> Result<()> {
+    let batch = vec![
+        InsertUser {
+            name: "Alice Johnson".into(),
+            email: "alice@example.com".into(),
+            active: true,
+        },
+        InsertUser {
+            name: "Bob Smith".into(),
+            email: "bob@example.com".into(),
+            active: true,
+        },
+        InsertUser {
+            name: "Charlie Brown".into(),
+            email: "charlie@example.com".into(),
+            active: false,
+        },
+    ];
+    let inserted = conn.insert_many(&batch)?;
+    println!("Batch inserted {inserted} users");
+
+    let upsert = UpsertUser {
+        name: "Alice Updated".into(),
+        email: "alice@example.com".into(),
         active: true,
     };
-    
-    let user2 = InsertUser {
-        name: "Bob Smith".to_string(),
-        email: "bob@example.com".to_string(),
+    conn.insert(&upsert)?;
+    println!("Upserted alice@example.com");
+    Ok(())
+}
+
+fn demo_crud(conn: &Connection) -> Result<()> {
+    let id: i64 = conn.insert_returning(&InsertUser {
+        name: "Diana Prince".into(),
+        email: "diana@example.com".into(),
         active: true,
-    };
-    
-    let user3 = InsertUser {
-        name: "Charlie Brown".to_string(),
-        email: "charlie@example.com".to_string(),
-        active: false,
-    };
-    
-    // Using the function-based approach
-    // Note: SQLite insert returns rows affected
-    let rows1: usize = insert(conn, user1)?;
-    let rows2: usize = insert(conn, user2)?;
-    let rows3: usize = insert(conn, user3)?;
-    
-    println!("Inserted {} + {} + {} users", rows1, rows2, rows3);
-    
-    // Get the IDs of inserted records
-    let id1 = conn.last_insert_rowid() - 2;
-    let _id2 = conn.last_insert_rowid() - 1;
-    let _id3 = conn.last_insert_rowid();
-    
-    // Fetch a single user
-    let query = GetUserById {
-        id: id1,
-        name: String::new(),
-        email: String::new(),
-        active: false,
-    };
-    
-    let user = fetch(conn, &query)?;
-    println!("Fetched user: {:?}", user);
-    
-    // Fetch all active users
-    let active_query = GetActiveUsers {
+    })?;
+
+    let user = conn.fetch(&GetUserById { id })?;
+    println!("Fetched user: {user:?}");
+
+    conn.update(&UpdateUser {
+        id,
+        name: "Diana Prince (Updated)".into(),
+        email: "wonderwoman@example.com".into(),
+    })?;
+
+    let matched = conn.fetch_all(&SearchUsers {
+        q: "%Alice%".into(),
         active: true,
-        id: 0,
-        name: String::new(),
-        email: String::new(),
+    })?;
+    println!("SearchUsers matched {} row(s)", matched.len());
+
+    conn.delete(&DeleteUser { id })?;
+    assert!(conn.fetch_optional(&GetUserById { id })?.is_none());
+    Ok(())
+}
+
+fn demo_filterable(conn: &Connection) -> Result<()> {
+    let filter_query = UserFilter {
+        name: Some("%a%".into()),
+        active: Some(true),
+        sort: Some(SortSpec::desc("name")),
+        page: Some(Pagination::page(1, 10)),
     };
-    
-    let active_users = fetch_all(conn, &active_query)?;
-    println!("Active users: {} found", active_users.len());
-    for user in active_users {
-        println!("  - {:?}", user);
+    let users = conn.filter(&filter_query)?;
+    println!("Filterable returned {} user(s):", users.len());
+    for u in users {
+        println!("  - {} <{}>", u.name, u.email);
     }
-    
-    Ok(())
-}
-
-fn demo_extension_methods(conn: &Connection) -> Result<()> {
-    // Insert using extension method
-    let new_user = InsertUser {
-        name: "Diana Prince".to_string(),
-        email: "diana@example.com".to_string(),
-        active: true,
-    };
-    
-    let rows: usize = conn.insert(new_user)?;
-    println!("Inserted {} user(s)", rows);
-    let id = conn.last_insert_rowid(); // Get the last inserted ID
-    
-    // Update using extension method
-    let update = UpdateUser {
-        id,
-        name: "Diana Prince (Wonder Woman)".to_string(),
-        email: "wonderwoman@example.com".to_string(),
-    };
-    
-    let affected = conn.update(update)?;
-    println!("Updated {} row(s)", affected);
-    
-    // Fetch using extension method
-    let query = GetUserById {
-        id,
-        name: String::new(),
-        email: String::new(),
-        active: false,
-    };
-    
-    let user = conn.fetch(&query)?;
-    println!("Updated user: {:?}", user);
-    
-    // Delete using extension method
-    let delete = DeleteUser { id };
-    let deleted = conn.delete(delete)?;
-    println!("Deleted {} row(s)", deleted);
-    
     Ok(())
 }
 
 fn demo_transactions(conn: &mut Connection) -> Result<()> {
-    // SQLite transactions
-    let tx = conn.transaction()?;
-    
-    // Insert a user
-    let user = InsertUser {
-        name: "Eve Wilson".to_string(),
-        email: "eve@example.com".to_string(),
+    let tx = transactional::begin(conn)?;
+    let id: i64 = tx.insert_returning(&InsertUser {
+        name: "Eve Wilson".into(),
+        email: "eve@example.com".into(),
         active: true,
-    };
-    
-    let rows: usize = tx.insert(user)?;
-    let id = tx.last_insert_rowid();
-    println!("In transaction: Inserted {} user(s) with ID: {}", rows, id);
-    
-    // Update the user
-    let update = UpdateUser {
-        id,
-        name: "Eve Wilson (Updated)".to_string(),
-        email: "eve.updated@example.com".to_string(),
-    };
-    
-    tx.update(update)?;
-    println!("In transaction: Updated user");
-    
-    // Fetch to verify
-    let query = GetUserById {
-        id,
-        name: String::new(),
-        email: String::new(),
-        active: false,
-    };
-    
-    let user = tx.fetch(&query)?;
-    println!("In transaction: User state: {:?}", user);
-    
-    // Commit the transaction
+    })?;
+    let user = tx.fetch(&GetUserById { id })?;
+    println!("In tx fetched: {user:?}");
     tx.commit()?;
-    println!("Transaction committed successfully");
-    
     Ok(())
 }
 
 fn demo_complex_queries(conn: &Connection) -> Result<()> {
-    // Insert some posts for testing
-    conn.execute(
-        "INSERT INTO posts (user_id, title, content) VALUES 
+    conn.execute_batch(
+        "INSERT INTO posts (user_id, title, content) VALUES
          (1, 'First Post', 'Hello World'),
          (1, 'Second Post', 'Another post'),
-         (2, 'Bob''s Post', 'Hi there')",
-        [],
+         (2, 'Bob Post', 'Hi there');",
     )?;
-    
-    // Execute complex query with JOIN
-    let query = GetUserWithPostCount {
-        active: true,
-        id: 0,
-        name: String::new(),
-        email: String::new(),
-        post_count: 0,
-    };
-    let results = conn.fetch_all(&query)?;
-    
-    println!("Users with post counts:");
-    for user in results {
-        println!("  - {}: {} posts", user.name, user.post_count);
+    let stats = conn.fetch_all(&GetUserWithPostCount { active: true })?;
+    for s in stats {
+        println!("  - {}: {} posts", s.name, s.post_count);
     }
-    
     Ok(())
 }

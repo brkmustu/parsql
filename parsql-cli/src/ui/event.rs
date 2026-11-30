@@ -1,78 +1,55 @@
-//! Event handling for the TUI
+//! Terminal event loop handler.
 
 use anyhow::Result;
-use crossterm::event::{self, Event as CrosstermEvent, KeyEvent, MouseEvent};
-use std::{
-    sync::mpsc,
-    thread,
-    time::{Duration, Instant},
-};
+use crossterm::event::{self, Event as CrosstermEvent, KeyEvent, KeyEventKind};
+use std::time::{Duration, Instant};
 
-/// Terminal events
+/// Application input and tick events.
 #[derive(Clone, Debug)]
 pub enum Event {
-    /// Terminal tick
+    /// Periodic tick for polling worker results and animations.
     Tick,
-    /// Key press
+    /// Keyboard press event.
     Key(KeyEvent),
-    /// Mouse event
-    Mouse(MouseEvent),
-    /// Terminal resize
-    Resize(u16, u16),
 }
 
-/// Terminal event handler
+/// Polls crossterm terminal events without spawning dead threads.
 pub struct EventHandler {
-    sender: mpsc::Sender<Event>,
-    receiver: mpsc::Receiver<Event>,
-    handler: thread::JoinHandle<()>,
+    tick_rate: Duration,
+    last_tick: Instant,
 }
 
 impl EventHandler {
-    /// Constructs a new instance of [`EventHandler`]
-    pub fn new(tick_rate: u64) -> Self {
-        let tick_rate = Duration::from_millis(tick_rate);
-        let (sender, receiver) = mpsc::channel();
-        let handler = {
-            let sender = sender.clone();
-            thread::spawn(move || {
-                let mut last_tick = Instant::now();
-                loop {
-                    let timeout = tick_rate
-                        .checked_sub(last_tick.elapsed())
-                        .unwrap_or_else(|| Duration::from_secs(0));
-
-                    if event::poll(timeout).expect("Failed to poll events") {
-                        match event::read().expect("Failed to read event") {
-                            CrosstermEvent::Key(key) => {
-                                sender.send(Event::Key(key)).expect("Failed to send key event");
-                            }
-                            CrosstermEvent::Mouse(mouse) => {
-                                sender.send(Event::Mouse(mouse)).expect("Failed to send mouse event");
-                            }
-                            CrosstermEvent::Resize(width, height) => {
-                                sender.send(Event::Resize(width, height)).expect("Failed to send resize event");
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    if last_tick.elapsed() >= tick_rate {
-                        sender.send(Event::Tick).expect("Failed to send tick event");
-                        last_tick = Instant::now();
-                    }
-                }
-            })
-        };
+    /// Creates an [`EventHandler`] with the specified tick interval in milliseconds.
+    #[must_use]
+    pub fn new(tick_rate_ms: u64) -> Self {
         Self {
-            sender,
-            receiver,
-            handler,
+            tick_rate: Duration::from_millis(tick_rate_ms),
+            last_tick: Instant::now(),
         }
     }
 
-    /// Receive the next event from the handler thread
+    /// Blocks until the next key press or tick interval expires.
     pub fn next(&mut self) -> Result<Event> {
-        Ok(self.receiver.recv()?)
+        let timeout = self
+            .tick_rate
+            .checked_sub(self.last_tick.elapsed())
+            .unwrap_or(Duration::ZERO);
+
+        if event::poll(timeout)? {
+            match event::read()? {
+                CrosstermEvent::Key(key) if key.kind == KeyEventKind::Press => {
+                    return Ok(Event::Key(key));
+                }
+                _ => {}
+            }
+        }
+
+        if self.last_tick.elapsed() >= self.tick_rate {
+            self.last_tick = Instant::now();
+            return Ok(Event::Tick);
+        }
+
+        Ok(Event::Tick)
     }
 }

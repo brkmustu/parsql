@@ -1,878 +1,597 @@
-//! Migration command implementations
+//! Migration command implementations backed by `parsql_migrations::MigrationEngine`.
 
 use crate::config::Config;
-use crate::utils::{self, DatabaseType, Progress};
+use crate::utils;
 use crate::MigrateCommands;
 use anyhow::{Context, Result};
 use colored::Colorize;
-use parsql_migrations::prelude::*;
-use sha2::{Sha256, Digest};
-use std::fs;
-use std::path::Path;
+use parsql_migrations::{
+    DatabaseKind, LintDialect, LintSeverity, MigrationEngine, MigrationFormat,
+};
 
+/// Executes a `parsql migrate` subcommand using the unified [`MigrationEngine`].
 pub fn handle_command(
     command: MigrateCommands,
     database_url: &str,
     config: &Config,
     verbose: bool,
 ) -> Result<()> {
+    let dir_override = match &command {
+        MigrateCommands::Create { dir, .. }
+        | MigrateCommands::Run { dir, .. }
+        | MigrateCommands::Rollback { dir, .. }
+        | MigrateCommands::Status { dir, .. }
+        | MigrateCommands::Validate { dir, .. }
+        | MigrateCommands::List { dir, .. }
+        | MigrateCommands::Lint { dir, .. }
+        | MigrateCommands::AdoptSqlx { dir, .. } => dir.as_deref(),
+    };
+    let migrations_dir = dir_override.unwrap_or(&config.migrations.directory);
+    let engine = MigrationEngine::new(migrations_dir, config.to_parsql_migration_config());
+
     match command {
-        MigrateCommands::Create { name, migration_type } => {
-            create_migration(&name, &migration_type, &config.migrations.directory)?;
-        }
-        
-        MigrateCommands::Run { database_url: cmd_url, dry_run, target } => {
+        MigrateCommands::Create {
+            name,
+            migration_type,
+            ..
+        } => create_migration(&engine, &name, &migration_type),
+
+        MigrateCommands::Run {
+            database_url: cmd_url,
+            dry_run,
+            target,
+            ..
+        } => {
             let url = cmd_url.as_deref().unwrap_or(database_url);
-            run_migrations(url, config, dry_run, target, verbose)?;
+            run_migrations(&engine, url, dry_run, target, verbose)
         }
-        
-        MigrateCommands::Rollback { to, database_url: cmd_url, dry_run } => {
+
+        MigrateCommands::Rollback {
+            to,
+            database_url: cmd_url,
+            dry_run,
+            ..
+        } => {
             let url = cmd_url.as_deref().unwrap_or(database_url);
-            rollback_migrations(url, config, to, dry_run, verbose)?;
+            rollback_migrations(&engine, url, to, dry_run, verbose)
         }
-        
-        MigrateCommands::Status { database_url: cmd_url, detailed } => {
+
+        MigrateCommands::Status {
+            database_url: cmd_url,
+            detailed,
+            ..
+        } => {
             let url = cmd_url.as_deref().unwrap_or(database_url);
-            show_status(url, config, detailed)?;
+            show_status(&engine, url, detailed)
         }
-        
-        MigrateCommands::Validate { check_gaps, verify_checksums } => {
-            validate_migrations(&config.migrations.directory, check_gaps, verify_checksums, verbose)?;
-        }
-        
-        MigrateCommands::List { pending, applied } => {
-            list_migrations(&config.migrations.directory, pending, applied)?;
+
+        MigrateCommands::Validate {
+            check_gaps,
+            verify_checksums,
+            ..
+        } => validate_migrations(&engine, database_url, check_gaps, verify_checksums, verbose),
+
+        MigrateCommands::List {
+            pending, applied, ..
+        } => list_migrations(&engine, database_url, pending, applied),
+
+        MigrateCommands::Lint {
+            dialect,
+            since,
+            strict,
+            ..
+        } => lint_migrations(&engine, database_url, dialect.as_deref(), since, strict),
+
+        MigrateCommands::AdoptSqlx {
+            database_url: cmd_url,
+            dry_run,
+            ..
+        } => {
+            let url = cmd_url.as_deref().unwrap_or(database_url);
+            adopt_sqlx_migrations(&engine, url, dry_run)
         }
     }
-    
-    Ok(())
 }
 
-fn create_migration(name: &str, migration_type: &str, directory: &str) -> Result<()> {
-    let timestamp = utils::get_timestamp();
-    
-    let dir_path = Path::new(directory);
-    fs::create_dir_all(dir_path)
-        .context("Failed to create migrations directory")?;
-    
-    let safe_name = name.replace(' ', "_").to_lowercase();
-    
+fn format_label(format: MigrationFormat) -> &'static str {
+    match format {
+        MigrationFormat::Parsql => "parsql",
+        MigrationFormat::Sqlx => "sqlx",
+        MigrationFormat::Diesel => "diesel",
+    }
+}
+
+fn resolve_lint_dialect(dialect: Option<&str>, database_url: &str) -> Result<LintDialect> {
+    match dialect.map(str::to_ascii_lowercase).as_deref() {
+        Some("postgres" | "postgresql" | "pg") => Ok(LintDialect::Postgres),
+        Some("scramdb") => Ok(LintDialect::ScramDb),
+        Some("sqlite") => Ok(LintDialect::Sqlite),
+        Some("generic") => Ok(LintDialect::Generic),
+        Some(other) => {
+            anyhow::bail!(
+                "Unsupported lint dialect '{other}'. Expected postgres, scramdb, sqlite, or generic"
+            )
+        }
+        None if database_url.starts_with("scramdb://") => Ok(LintDialect::ScramDb),
+        None if !database_url.is_empty() => Ok(DatabaseKind::from_url(database_url)
+            .map_or(LintDialect::Generic, DatabaseKind::as_lint_dialect)),
+        None => Ok(LintDialect::Generic),
+    }
+}
+
+fn create_migration(engine: &MigrationEngine, name: &str, migration_type: &str) -> Result<()> {
     match migration_type {
         "sql" => {
-            // Standardized format: {timestamp}_{name}
-            let up_file = dir_path.join(format!("{}_{}.up.sql", timestamp, safe_name));
-            let down_file = dir_path.join(format!("{}_{}.down.sql", timestamp, safe_name));
-            
-            let up_content = format!(
-                "-- Migration: {}\n-- Version: {}\n-- Created: {}\n\n-- Add your UP migration SQL here\n",
-                name,
-                timestamp,
-                chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
-            );
-            
-            let down_content = format!(
-                "-- Migration: {} (rollback)\n-- Version: {}\n-- Created: {}\n\n-- Add your DOWN migration SQL here\n",
-                name,
-                timestamp,
-                chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
-            );
-            
-            fs::write(&up_file, up_content)
-                .context("Failed to create up migration file")?;
-            fs::write(&down_file, down_content)
-                .context("Failed to create down migration file")?;
-            
-            utils::print_success(&format!("Created SQL migration: {}", safe_name));
-            println!("  {}: {}", "UP".green(), up_file.display());
-            println!("  {}: {}", "DOWN".red(), down_file.display());
+            let created = engine
+                .create_sql_migration(name)
+                .context("Failed to create SQL migration files")?;
+            utils::print_success(&format!(
+                "Created SQL migration version {} ({})",
+                created.version, created.name
+            ));
+            println!("  {} {}", "UP:".green(), created.primary_path.display());
+            if let Some(ref down) = created.secondary_path {
+                println!("  {} {}", "DOWN:".yellow(), down.display());
+            }
         }
-        
         "rust" => {
-            // Standardized format: {timestamp}_{name} (remove duplicate timestamp)
-            let rust_file = dir_path.join(format!("{}_{}.rs", timestamp, safe_name));
-            
-            let rust_content = format!(
-                r#"//! Migration: {}
-//! Version: {}
-//! Created: {}
-
-use parsql_migrations::prelude::*;
-
-pub struct Migration{};
-
-impl Migration for Migration{} {{
-    fn version(&self) -> i64 {{
-        {}
-    }}
-    
-    fn name(&self) -> &str {{
-        "{}"
-    }}
-    
-    fn up(&self, conn: &mut dyn MigrationConnection) -> Result<(), MigrationError> {{
-        // Add your UP migration logic here
-        conn.execute(
-            "CREATE TABLE example (
-                id SERIAL PRIMARY KEY,
-                name VARCHAR(255) NOT NULL
-            )"
-        )
-    }}
-    
-    fn down(&self, conn: &mut dyn MigrationConnection) -> Result<(), MigrationError> {{
-        // Add your DOWN migration logic here
-        conn.execute("DROP TABLE IF EXISTS example")
-    }}
-}}
-"#,
-                name,               // Migration comment
-                timestamp,          // Version comment  
-                chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), // Created comment
-                timestamp,          // struct name
-                timestamp,          // impl name
-                timestamp,          // version() return value
-                safe_name           // name() return value
-            );
-            
-            fs::write(&rust_file, rust_content)
+            let created = engine
+                .create_rust_migration(name)
                 .context("Failed to create Rust migration file")?;
-            
-            utils::print_success(&format!("Created Rust migration: {}", safe_name));
-            println!("  {}: {}", "File".cyan(), rust_file.display());
-            
-            utils::print_info("Remember to add this migration to your build.rs or mod.rs");
+            utils::print_success(&format!(
+                "Created Rust migration version {} ({})",
+                created.version, created.name
+            ));
+            println!("  {} {}", "FILE:".cyan(), created.primary_path.display());
         }
-        
-        _ => anyhow::bail!("Unknown migration type: {}", migration_type),
+        other => anyhow::bail!("Unsupported migration type: {other}"),
     }
-    
+
     Ok(())
 }
 
 fn run_migrations(
+    engine: &MigrationEngine,
     database_url: &str,
-    config: &Config,
     dry_run: bool,
     target: Option<i64>,
     verbose: bool,
 ) -> Result<()> {
-    let db_type = utils::parse_database_url(database_url)?;
-    
-    if verbose {
-        utils::print_info(&format!("Database: {} ({})", database_url, db_type.name()));
-    }
-    
-    let progress = Progress::new("Loading migrations");
-    let migrations = load_migrations_from_directory(&config.migrations.directory)?;
-    progress.finish_with_message(&format!("{} migrations found", migrations.len()));
-    
+    let migrations = engine
+        .load_migrations()
+        .context("Failed to load migrations")?;
+
     if migrations.is_empty() {
-        utils::print_warning("No migrations found");
+        utils::print_info("No migration files found");
         return Ok(());
     }
-    
-    if dry_run {
-        utils::print_info("DRY RUN - No changes will be applied");
-        
-        for migration in &migrations {
-            println!("Would run: {} - {}", migration.version, migration.name);
+
+    if verbose {
+        utils::print_info(&format!("Found {} migration file(s)", migrations.len()));
+    }
+
+    let outcome = engine
+        .run(database_url, target, dry_run)
+        .context("Failed to run migrations")?;
+
+    if outcome.dry_run {
+        utils::print_warning("DRY RUN MODE - No changes will be made to the database");
+        if outcome.planned.is_empty() {
+            utils::print_info("No migrations would be applied");
+        } else {
+            println!(
+                "\n{} {} migration(s) would be applied:",
+                "Planned:".cyan().bold(),
+                outcome.planned.len()
+            );
+            for item in &outcome.planned {
+                println!("  {} {} - {}", "+".green(), item.version, item.name);
+            }
         }
-        
         return Ok(());
     }
-    
-    // Run migrations based on database type
-    match db_type {
-        DatabaseType::PostgreSQL => {
-            run_postgres_migrations(database_url, config, migrations, target)?;
-        }
-        DatabaseType::SQLite => {
-            run_sqlite_migrations(database_url, config, migrations, target)?;
-        }
-    }
-    
-    Ok(())
-}
 
-#[cfg(feature = "postgres")]
-fn run_postgres_migrations(
-    database_url: &str,
-    config: &Config,
-    migrations: Vec<FileMigration>,
-    target: Option<i64>,
-) -> Result<()> {
-    use postgres::{Client, NoTls};
-    use parsql_migrations::postgres_simple::PostgresMigrationConnection;
-    
-    let progress = Progress::new("Connecting to PostgreSQL");
-    let mut client = Client::connect(database_url, NoTls)
-        .context("Failed to connect to PostgreSQL")?;
-    progress.finish();
-    
-    let mut migration_conn = PostgresMigrationConnection::new(&mut client);
-    let migration_config = config.to_parsql_migration_config();
-    let mut runner = MigrationRunner::with_config(migration_config);
-    
-    // Add migrations
-    for migration in migrations {
-        if let Some(target) = target {
-            if migration.version > target {
-                continue;
-            }
+    if let Some(report) = outcome.report {
+        if !report.skipped.is_empty() && verbose {
+            utils::print_info(&format!(
+                "Skipped {} already-applied migration(s)",
+                report.skipped.len()
+            ));
         }
-        runner.add_migration(Box::new(migration));
-    }
-    
-    // Run migrations
-    let progress = Progress::new("Running migrations");
-    let report = runner.run(&mut migration_conn)
-        .context("Failed to run migrations")?;
-    progress.finish();
-    
-    // Print report
-    if report.successful_count() > 0 {
-        utils::print_success(&format!("Applied {} migration(s)", report.successful_count()));
-    }
-    
-    if !report.skipped.is_empty() {
-        utils::print_info(&format!("Skipped {} migration(s) (already applied)", report.skipped.len()));
-    }
-    
-    if report.failed_count() > 0 {
-        utils::print_error(&format!("Failed {} migration(s)", report.failed_count()));
-        for result in &report.failed {
-            println!("  {} Version {}: {}", 
-                "✗".red(), 
-                result.version, 
-                result.error.as_ref().unwrap_or(&"Unknown error".to_string())
-            );
-        }
-        anyhow::bail!("Some migrations failed");
-    }
-    
-    Ok(())
-}
 
-#[cfg(feature = "sqlite")]
-fn run_sqlite_migrations(
-    database_url: &str,
-    config: &Config,
-    migrations: Vec<FileMigration>,
-    target: Option<i64>,
-) -> Result<()> {
-    use rusqlite::Connection;
-    use parsql_migrations::sqlite_simple::SqliteMigrationConnection;
-    
-    let db_path = database_url.strip_prefix("sqlite:").unwrap_or(database_url);
-    
-    let progress = Progress::new("Opening SQLite database");
-    let mut conn = Connection::open(db_path)
-        .context("Failed to open SQLite database")?;
-    progress.finish();
-    
-    let mut migration_conn = SqliteMigrationConnection::new(&mut conn);
-    let migration_config = config.to_parsql_migration_config();
-    let mut runner = MigrationRunner::with_config(migration_config);
-    
-    // Add migrations
-    for migration in migrations {
-        if let Some(target) = target {
-            if migration.version > target {
-                continue;
+        if report.successful_count() > 0 {
+            utils::print_success(&format!(
+                "Applied {} migration(s)",
+                report.successful_count()
+            ));
+            for res in &report.successful {
+                println!(
+                    "  {} Version {} - {} ({}ms)",
+                    "✓".green(),
+                    res.version,
+                    res.name,
+                    res.execution_time_ms
+                );
             }
+        } else if report.failed_count() == 0 {
+            utils::print_info("Database is up to date");
         }
-        runner.add_migration(Box::new(migration));
-    }
-    
-    // Run migrations
-    let progress = Progress::new("Running migrations");
-    let report = runner.run(&mut migration_conn)
-        .context("Failed to run migrations")?;
-    progress.finish();
-    
-    // Print report
-    if report.successful_count() > 0 {
-        utils::print_success(&format!("Applied {} migration(s)", report.successful_count()));
-    }
-    
-    if !report.skipped.is_empty() {
-        utils::print_info(&format!("Skipped {} migration(s) (already applied)", report.skipped.len()));
-    }
-    
-    if report.failed_count() > 0 {
-        utils::print_error(&format!("Failed {} migration(s)", report.failed_count()));
-        for result in &report.failed {
-            println!("  {} Version {}: {}", 
-                "✗".red(), 
-                result.version, 
-                result.error.as_ref().unwrap_or(&"Unknown error".to_string())
-            );
+
+        if report.failed_count() > 0 {
+            utils::print_error(&format!(
+                "Failed to apply {} migration(s)",
+                report.failed_count()
+            ));
+            for res in &report.failed {
+                println!(
+                    "  {} Version {}: {}",
+                    "✗".red(),
+                    res.version,
+                    res.error.as_deref().unwrap_or("Unknown error")
+                );
+            }
+            anyhow::bail!("Some migrations failed");
         }
-        anyhow::bail!("Some migrations failed");
     }
-    
+
     Ok(())
 }
 
 fn rollback_migrations(
+    engine: &MigrationEngine,
     database_url: &str,
-    config: &Config,
     target_version: i64,
     dry_run: bool,
-    verbose: bool,
+    _verbose: bool,
 ) -> Result<()> {
-    let db_type = utils::parse_database_url(database_url)?;
-    
-    if verbose {
-        utils::print_info(&format!("Database: {} ({})", database_url, db_type.name()));
-    }
-    
-    utils::print_info(&format!("Rolling back to version: {}", target_version));
-    
-    let progress = Progress::new("Loading migrations");
-    let migrations = load_migrations_from_directory(&config.migrations.directory)?;
-    progress.finish_with_message(&format!("{} migrations found", migrations.len()));
-    
-    if dry_run {
-        utils::print_info("DRY RUN - No changes will be applied");
-        utils::print_warning("Note: Cannot determine which migrations would be rolled back without database connection");
+    let outcome = engine
+        .rollback(database_url, target_version, dry_run)
+        .context("Failed to rollback migrations")?;
+
+    if outcome.dry_run {
+        utils::print_warning("DRY RUN MODE - No changes will be made to the database");
+        if outcome.planned.is_empty() {
+            utils::print_info("No migrations would be rolled back");
+        } else {
+            println!(
+                "\n{} {} migration(s) would be rolled back:",
+                "Planned rollback:".cyan().bold(),
+                outcome.planned.len()
+            );
+            for item in &outcome.planned {
+                println!("  {} {} - {}", "↩".yellow(), item.version, item.name);
+            }
+        }
         return Ok(());
     }
-    
-    // Run rollback based on database type
-    match db_type {
-        DatabaseType::PostgreSQL => {
-            rollback_postgres_migrations(database_url, config, migrations, target_version)?;
+
+    if let Some(report) = outcome.report {
+        if report.successful_count() > 0 {
+            utils::print_success(&format!(
+                "Rolled back {} migration(s)",
+                report.successful_count()
+            ));
+            for res in &report.successful {
+                println!("  {} Version {} - {}", "↩".cyan(), res.version, res.name);
+            }
+        } else if report.failed_count() == 0 {
+            utils::print_info("No migrations to roll back");
         }
-        DatabaseType::SQLite => {
-            rollback_sqlite_migrations(database_url, config, migrations, target_version)?;
+
+        if report.failed_count() > 0 {
+            utils::print_error(&format!(
+                "Failed to rollback {} migration(s)",
+                report.failed_count()
+            ));
+            for res in &report.failed {
+                println!(
+                    "  {} Version {}: {}",
+                    "✗".red(),
+                    res.version,
+                    res.error.as_deref().unwrap_or("Unknown error")
+                );
+            }
+            anyhow::bail!("Some rollbacks failed");
         }
     }
-    
+
     Ok(())
 }
 
-fn show_status(
-    database_url: &str,
-    config: &Config,
-    detailed: bool,
-) -> Result<()> {
-    let db_type = utils::parse_database_url(database_url)?;
-    
-    utils::print_info(&format!("Database: {} ({})", database_url, db_type.name()));
-    
-    let progress = Progress::new("Loading migrations");
-    let migrations = load_migrations_from_directory(&config.migrations.directory)?;
-    progress.finish_with_message(&format!("{} migrations found", migrations.len()));
-    
-    // Get status based on database type
-    match db_type {
-        DatabaseType::PostgreSQL => {
-            show_postgres_status(database_url, config, migrations, detailed)?;
-        }
-        DatabaseType::SQLite => {
-            show_sqlite_status(database_url, config, migrations, detailed)?;
+fn show_status(engine: &MigrationEngine, database_url: &str, detailed: bool) -> Result<()> {
+    let statuses = engine
+        .status(database_url)
+        .context("Failed to query migration status")?;
+
+    println!("\n{}", "Migration Status:".bold());
+    println!("{}", "=".repeat(72));
+
+    if statuses.is_empty() {
+        println!("No migration files found");
+        return Ok(());
+    }
+
+    let mut applied_count = 0usize;
+    let mut pending_count = 0usize;
+
+    for st in &statuses {
+        let state_badge = if st.applied {
+            applied_count += 1;
+            "✓ APPLIED".green().to_string()
+        } else {
+            pending_count += 1;
+            "○ PENDING".yellow().to_string()
+        };
+
+        let checksum_badge = match st.checksum_matches {
+            Some(true) => "sha256:ok".green().to_string(),
+            Some(false) => "sha256:MISMATCH".red().bold().to_string(),
+            None => "sha256:-".dimmed().to_string(),
+        };
+
+        let lint_badge = if st.lint.error_count > 0 {
+            format!("lint:{}E", st.lint.error_count).red().to_string()
+        } else if st.lint.warning_count > 0 {
+            format!("lint:{}W", st.lint.warning_count)
+                .yellow()
+                .to_string()
+        } else {
+            "lint:ok".green().to_string()
+        };
+
+        println!(
+            "{:14} {:28} [{:6}] {}  {}  {}",
+            st.version,
+            st.name,
+            format_label(st.format),
+            state_badge,
+            checksum_badge,
+            lint_badge
+        );
+
+        if detailed {
+            println!("    Local checksum : {}", st.local_checksum);
+            if let Some(ref stored) = st.stored_checksum {
+                println!("    Stored checksum: {stored}");
+            }
+            if let Some(applied_at) = st.applied_at {
+                println!("    Applied at     : {applied_at}");
+            }
+            if let Some(ms) = st.execution_time_ms {
+                println!("    Duration       : {ms}ms");
+            }
+            if !st.lint.issues.is_empty() {
+                for issue in &st.lint.issues {
+                    println!(
+                        "    [{}] {} (line {}): {}",
+                        issue.severity.label(),
+                        issue.rule_id,
+                        issue.line,
+                        issue.message
+                    );
+                }
+            }
         }
     }
-    
+
+    println!("{}", "-".repeat(72));
+    println!(
+        "Total: {} migration(s) ({} applied, {} pending)",
+        statuses.len(),
+        applied_count,
+        pending_count
+    );
+
     Ok(())
 }
 
 fn validate_migrations(
-    directory: &str,
+    engine: &MigrationEngine,
+    database_url: &str,
     check_gaps: bool,
     verify_checksums: bool,
     verbose: bool,
 ) -> Result<()> {
-    let migrations = load_migrations_from_directory(directory)?;
-    
-    if migrations.is_empty() {
-        utils::print_warning("No migrations found");
-        return Ok(());
-    }
-    
-    utils::print_info(&format!("Found {} migration(s)", migrations.len()));
-    
-    // Check for version gaps
-    if check_gaps {
-        let mut versions: Vec<i64> = migrations.iter().map(|m| m.version).collect();
-        versions.sort();
-        
-        let mut has_gaps = false;
-        for i in 1..versions.len() {
-            if versions[i] - versions[i-1] > 1 {
-                utils::print_warning(&format!(
-                    "Gap detected between versions {} and {}", 
-                    versions[i-1], 
-                    versions[i]
-                ));
-                has_gaps = true;
-            }
-        }
-        
-        if !has_gaps {
-            utils::print_success("No version gaps found");
+    let db_opt = (!database_url.is_empty()).then_some(database_url);
+    let summary = engine
+        .validate(db_opt, check_gaps, verify_checksums)
+        .context("Failed to validate migrations")?;
+
+    utils::print_info(&format!(
+        "Validated {} migration(s) (lint: {} error(s), {} warning(s), {} info)",
+        summary.total_migrations,
+        summary.lint_report.error_count,
+        summary.lint_report.warning_count,
+        summary.lint_report.info_count
+    ));
+
+    if verbose {
+        for issue in &summary.lint_report.issues {
+            println!(
+                "  [{}] {} line {}: {}",
+                issue.severity.label(),
+                issue.rule_id,
+                issue.line,
+                issue.message
+            );
         }
     }
-    
-    if verify_checksums {
-        utils::print_info("Verifying migration checksums...");
-        
-        let checksum_errors = 0;
-        for migration in &migrations {
-            let calculated_checksum = calculate_migration_checksum(migration);
-            
-            // For now, just show the checksum (we'll add comparison with DB later)
-            if verbose {
-                println!("  {} - {}: {}", 
-                    migration.version, 
-                    migration.name, 
-                    &calculated_checksum[..8]
-                );
-            }
-        }
-        
-        if checksum_errors == 0 {
-            utils::print_success("All checksums verified");
-        } else {
-            utils::print_error(&format!("{} checksum error(s) found", checksum_errors));
+
+    if !summary.gaps.is_empty() {
+        for gap in &summary.gaps {
+            utils::print_warning(&format!(
+                "Non-contiguous version gap between {} and {}",
+                gap.previous_version, gap.next_version
+            ));
         }
     }
-    
+
+    if !summary.checksum_mismatches.is_empty() {
+        for ver in &summary.checksum_mismatches {
+            utils::print_error(&format!("Checksum mismatch detected for migration {ver}"));
+        }
+        anyhow::bail!(
+            "Checksum mismatch detected for {} migration(s)",
+            summary.checksum_mismatches.len()
+        );
+    }
+
+    utils::print_success("All migrations are valid");
     Ok(())
 }
 
 fn list_migrations(
-    directory: &str,
-    pending_only: bool,
-    applied_only: bool,
+    engine: &MigrationEngine,
+    database_url: &str,
+    pending: bool,
+    applied: bool,
 ) -> Result<()> {
-    let migrations = load_migrations_from_directory(directory)?;
-    
-    if migrations.is_empty() {
-        utils::print_warning("No migrations found");
+    if (pending || applied) && !database_url.is_empty() {
+        let statuses = engine
+            .status(database_url)
+            .context("Failed to query migration status")?;
+        println!("\n{}", "Migrations:".bold());
+        println!("{}", "=".repeat(60));
+        for st in statuses {
+            if pending && st.applied {
+                continue;
+            }
+            if applied && !st.applied {
+                continue;
+            }
+            let badge = if st.applied { "applied" } else { "pending" };
+            println!(
+                "{:14} {:30} [{:6}] {}",
+                st.version,
+                st.name,
+                format_label(st.format),
+                badge
+            );
+        }
         return Ok(());
     }
-    
-    println!("{}", "Available Migrations:".bold());
-    println!();
-    
-    let headers = vec!["Version", "Name", "Type"];
-    let mut rows = Vec::new();
-    
-    for migration in migrations {
-        rows.push(vec![
-            migration.version.to_string(),
-            migration.name.clone(),
-            migration.migration_type.clone(),
-        ]);
+
+    let migrations = engine
+        .load_migrations()
+        .context("Failed to list migration files")?;
+
+    println!("\n{}", "Available Migrations:".bold());
+    println!("{}", "=".repeat(60));
+    if migrations.is_empty() {
+        println!("No migration files found");
+        return Ok(());
     }
-    
-    print!("{}", utils::format_table(headers, rows));
-    
-    if pending_only || applied_only {
-        utils::print_info("Filtering by status requires database connection (not yet implemented)");
+
+    for mig in &migrations {
+        let down_tag = if mig.down_sql.is_some() {
+            "up+down"
+        } else {
+            "up only"
+        };
+        println!(
+            "{:14} {:30} [{:6}] ({})",
+            mig.version,
+            mig.name,
+            format_label(mig.format),
+            down_tag
+        );
     }
-    
+    println!("{}", "-".repeat(60));
+    println!("Total: {} migration(s)", migrations.len());
     Ok(())
 }
 
-#[cfg(feature = "postgres")]
-fn show_postgres_status(
+fn adopt_sqlx_migrations(
+    engine: &MigrationEngine,
     database_url: &str,
-    config: &Config,
-    migrations: Vec<FileMigration>,
-    detailed: bool,
+    dry_run: bool,
 ) -> Result<()> {
-    use postgres::{Client, NoTls};
-    use parsql_migrations::postgres_simple::PostgresMigrationConnection;
-    
-    let progress = Progress::new("Connecting to PostgreSQL");
-    let mut client = Client::connect(database_url, NoTls)
-        .context("Failed to connect to PostgreSQL")?;
-    progress.finish();
-    
-    let mut migration_conn = PostgresMigrationConnection::new(&mut client);
-    
-    // Get applied migrations
-    let records = migration_conn.query_migrations(&config.migrations.table_name)
-        .context("Failed to fetch applied migrations")?;
-    
-    // Convert to map for easy lookup
-    let mut applied = std::collections::HashMap::new();
-    for record in records {
-        applied.insert(record.version, record);
+    let report = engine
+        .adopt_sqlx(database_url, dry_run)
+        .context("Failed to adopt _sqlx_migrations")?;
+    if dry_run {
+        utils::print_warning("DRY RUN MODE - No changes were made to the database");
     }
-    
-    let total_count = migrations.len();
-    let applied_count = applied.len();
-    let pending_count = migrations.iter()
-        .filter(|m| !applied.contains_key(&m.version))
-        .count();
-    
-    // Print summary
-    println!();
-    println!("{}", "Migration Status:".bold());
-    println!("  {} migrations", utils::colorize_number(total_count, "Total"));
-    println!("  {} migrations", utils::colorize_number(applied_count, "Applied").green());
-    println!("  {} migrations", utils::colorize_number(pending_count, "Pending").yellow());
-    
-    if detailed {
-        println!();
-        println!("{}", "Detailed Status:".bold());
-        
-        let headers = vec!["Version", "Name", "Status", "Applied At", "Checksum"];
-        let mut rows = Vec::new();
-        
-        for migration in migrations {
-            let status;
-            let applied_at;
-            
-            if let Some(record) = applied.get(&migration.version) {
-                status = "Applied".green().to_string();
-                applied_at = record.applied_at.format("%Y-%m-%d %H:%M:%S").to_string();
+    utils::print_success(&format!(
+        "sqlx adoption complete: {} adopted, {} already present, {} unmatched",
+        report.adopted.len(),
+        report.already_present.len(),
+        report.skipped_unmatched.len()
+    ));
+    Ok(())
+}
+
+fn lint_migrations(
+    engine: &MigrationEngine,
+    database_url: &str,
+    dialect: Option<&str>,
+    since: Option<i64>,
+    strict: bool,
+) -> Result<()> {
+    let resolved = resolve_lint_dialect(dialect, database_url)?;
+    let results = engine
+        .lint_since(resolved, since)
+        .context("Failed to lint migrations")?;
+
+    let mut total_errors = 0usize;
+    let mut total_warnings = 0usize;
+    let mut total_infos = 0usize;
+
+    println!("\n{} (dialect: {:?})", "DDL Lint Report:".bold(), resolved);
+    println!("{}", "=".repeat(72));
+
+    for (mig, report) in &results {
+        total_errors += report.error_count;
+        total_warnings += report.warning_count;
+        total_infos += report.info_count;
+
+        if report.issues.is_empty() {
+            println!("{} {} - {} [OK]", "✓".green(), mig.version, mig.name);
+            continue;
+        }
+
+        println!(
+            "{} {} - {} ({}E / {}W / {}I)",
+            if report.error_count > 0 {
+                "✗".red()
             } else {
-                status = "Pending".yellow().to_string();
-                applied_at = "-".to_string();
-            }
-            
-            let checksum_status = if let Some(record) = applied.get(&migration.version) {
-                let calculated_checksum = calculate_migration_checksum(&migration);
-                if let Some(ref stored_checksum) = record.checksum {
-                    if stored_checksum == &calculated_checksum {
-                        "✓".green().to_string()
-                    } else {
-                        format!("✗ Mismatch").red().to_string()
-                    }
-                } else {
-                    "No checksum".dimmed().to_string()
-                }
-            } else {
-                "-".to_string()
+                "⚠".yellow()
+            },
+            mig.version,
+            mig.name,
+            report.error_count,
+            report.warning_count,
+            report.info_count
+        );
+
+        for issue in &report.issues {
+            let sev = match issue.severity {
+                LintSeverity::Error => "ERROR".red().bold(),
+                LintSeverity::Warning => "WARN ".yellow().bold(),
+                LintSeverity::Info => "INFO ".blue().bold(),
             };
-            
-            rows.push(vec![
-                migration.version.to_string(),
-                migration.name.clone(),
-                status,
-                applied_at,
-                checksum_status,
-            ]);
-        }
-        
-        print!("{}", utils::format_table(headers, rows));
-    }
-    
-    Ok(())
-}
-
-#[cfg(feature = "sqlite")]
-fn show_sqlite_status(
-    database_url: &str,
-    config: &Config,
-    migrations: Vec<FileMigration>,
-    detailed: bool,
-) -> Result<()> {
-    use rusqlite::Connection;
-    use parsql_migrations::sqlite_simple::SqliteMigrationConnection;
-    
-    let db_path = database_url.strip_prefix("sqlite:").unwrap_or(database_url);
-    
-    let progress = Progress::new("Opening SQLite database");
-    let mut conn = Connection::open(db_path)
-        .context("Failed to open SQLite database")?;
-    progress.finish();
-    
-    let mut migration_conn = SqliteMigrationConnection::new(&mut conn);
-    
-    // Get applied migrations
-    let records = migration_conn.query_migrations(&config.migrations.table_name)
-        .context("Failed to fetch applied migrations")?;
-    
-    // Convert to map for easy lookup
-    let mut applied = std::collections::HashMap::new();
-    for record in records {
-        applied.insert(record.version, record);
-    }
-    
-    let total_count = migrations.len();
-    let applied_count = applied.len();
-    let pending_count = migrations.iter()
-        .filter(|m| !applied.contains_key(&m.version))
-        .count();
-    
-    // Print summary
-    println!();
-    println!("{}", "Migration Status:".bold());
-    println!("  {} migrations", utils::colorize_number(total_count, "Total"));
-    println!("  {} migrations", utils::colorize_number(applied_count, "Applied").green());
-    println!("  {} migrations", utils::colorize_number(pending_count, "Pending").yellow());
-    
-    if detailed {
-        println!();
-        println!("{}", "Detailed Status:".bold());
-        
-        let headers = vec!["Version", "Name", "Status", "Applied At", "Checksum"];
-        let mut rows = Vec::new();
-        
-        for migration in migrations {
-            let status;
-            let applied_at;
-            
-            if let Some(record) = applied.get(&migration.version) {
-                status = "Applied".green().to_string();
-                applied_at = record.applied_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            } else {
-                status = "Pending".yellow().to_string();
-                applied_at = "-".to_string();
-            }
-            
-            let checksum_status = if let Some(record) = applied.get(&migration.version) {
-                let calculated_checksum = calculate_migration_checksum(&migration);
-                if let Some(ref stored_checksum) = record.checksum {
-                    if stored_checksum == &calculated_checksum {
-                        "✓".green().to_string()
-                    } else {
-                        format!("✗ Mismatch").red().to_string()
-                    }
-                } else {
-                    "No checksum".dimmed().to_string()
-                }
-            } else {
-                "-".to_string()
-            };
-            
-            rows.push(vec![
-                migration.version.to_string(),
-                migration.name.clone(),
-                status,
-                applied_at,
-                checksum_status,
-            ]);
-        }
-        
-        print!("{}", utils::format_table(headers, rows));
-    }
-    
-    Ok(())
-}
-
-// Helper structures and functions
-
-fn calculate_migration_checksum(migration: &FileMigration) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(migration.version.to_string());
-    hasher.update(&migration.name);
-    
-    if let Some(ref up_sql) = migration.up_sql {
-        hasher.update(up_sql);
-    }
-    if let Some(ref down_sql) = migration.down_sql {
-        hasher.update(down_sql);
-    }
-    
-    format!("{:x}", hasher.finalize())
-}
-
-struct FileMigration {
-    version: i64,
-    name: String,
-    migration_type: String,
-    up_sql: Option<String>,
-    down_sql: Option<String>,
-}
-
-impl Migration for FileMigration {
-    fn version(&self) -> i64 {
-        self.version
-    }
-    
-    fn name(&self) -> &str {
-        &self.name
-    }
-    
-    fn up(&self, conn: &mut dyn MigrationConnection) -> Result<(), MigrationError> {
-        if let Some(ref sql) = self.up_sql {
-            conn.execute(sql)?;
-        }
-        Ok(())
-    }
-    
-    fn down(&self, conn: &mut dyn MigrationConnection) -> Result<(), MigrationError> {
-        if let Some(ref sql) = self.down_sql {
-            conn.execute(sql)?;
-        }
-        Ok(())
-    }
-    
-    fn checksum(&self) -> String {
-        calculate_migration_checksum(self)
-    }
-}
-
-fn load_migrations_from_directory(directory: &str) -> Result<Vec<FileMigration>> {
-    let dir_path = Path::new(directory);
-    
-    if !dir_path.exists() {
-        return Ok(Vec::new());
-    }
-    
-    let mut migrations = Vec::new();
-    
-    for entry in fs::read_dir(dir_path)? {
-        let entry = entry?;
-        let path = entry.path();
-        
-        if let Some(file_name) = path.file_name() {
-            let file_name_str = file_name.to_string_lossy();
-            
-            // Parse SQL migrations
-            if file_name_str.ends_with(".up.sql") {
-                let base_name = file_name_str.trim_end_matches(".up.sql");
-                let parts: Vec<&str> = base_name.splitn(3, '_').collect();
-                
-                if parts.len() >= 3 {
-                    let version = parts[0].parse::<i64>()
-                        .context("Failed to parse migration version")?;
-                    let name = parts[2].to_string();
-                    
-                    let up_sql = fs::read_to_string(&path)
-                        .context("Failed to read up migration file")?;
-                    
-                    let down_path = path.with_file_name(format!("{}.down.sql", base_name));
-                    let down_sql = if down_path.exists() {
-                        Some(fs::read_to_string(&down_path)
-                            .context("Failed to read down migration file")?)
-                    } else {
-                        None
-                    };
-                    
-                    migrations.push(FileMigration {
-                        version,
-                        name,
-                        migration_type: "SQL".to_string(),
-                        up_sql: Some(up_sql),
-                        down_sql,
-                    });
-                }
-            }
-            
-            // TODO: Parse Rust migrations
-        }
-    }
-    
-    migrations.sort_by_key(|m| m.version);
-    Ok(migrations)
-}
-
-#[cfg(feature = "postgres")]
-fn rollback_postgres_migrations(
-    database_url: &str,
-    config: &Config,
-    migrations: Vec<FileMigration>,
-    target_version: i64,
-) -> Result<()> {
-    use postgres::{Client, NoTls};
-    use parsql_migrations::postgres_simple::PostgresMigrationConnection;
-    
-    let progress = Progress::new("Connecting to PostgreSQL");
-    let mut client = Client::connect(database_url, NoTls)
-        .context("Failed to connect to PostgreSQL")?;
-    progress.finish();
-    
-    let mut migration_conn = PostgresMigrationConnection::new(&mut client);
-    let migration_config = config.to_parsql_migration_config();
-    let mut runner = MigrationRunner::with_config(migration_config);
-    
-    // Add all migrations
-    for migration in migrations {
-        runner.add_migration(Box::new(migration));
-    }
-    
-    // Perform rollback
-    let progress = Progress::new("Rolling back migrations");
-    let report = runner.rollback(&mut migration_conn, target_version)
-        .context("Failed to rollback migrations")?;
-    progress.finish();
-    
-    // Print report
-    if report.successful_count() > 0 {
-        utils::print_success(&format!("Rolled back {} migration(s)", report.successful_count()));
-        for result in &report.successful {
-            println!("  {} Version {} - {}", "↩".cyan(), result.version, result.name);
-        }
-    } else {
-        utils::print_info("No migrations to roll back");
-    }
-    
-    if report.failed_count() > 0 {
-        utils::print_error(&format!("Failed to rollback {} migration(s)", report.failed_count()));
-        for result in &report.failed {
-            println!("  {} Version {}: {}", 
-                "✗".red(), 
-                result.version, 
-                result.error.as_ref().unwrap_or(&"Unknown error".to_string())
+            println!(
+                "    [{}] {} (line {}): {}",
+                sev, issue.rule_id, issue.line, issue.message
             );
+            if let Some(ref suggestion) = issue.suggestion {
+                println!("      {} {}", "hint:".dimmed(), suggestion.dimmed());
+            }
         }
-        anyhow::bail!("Some rollbacks failed");
     }
-    
-    Ok(())
-}
 
-#[cfg(feature = "sqlite")]
-fn rollback_sqlite_migrations(
-    database_url: &str,
-    config: &Config,
-    migrations: Vec<FileMigration>,
-    target_version: i64,
-) -> Result<()> {
-    use rusqlite::Connection;
-    use parsql_migrations::sqlite_simple::SqliteMigrationConnection;
-    
-    let db_path = database_url.strip_prefix("sqlite:").unwrap_or(database_url);
-    
-    let progress = Progress::new("Opening SQLite database");
-    let mut conn = Connection::open(db_path)
-        .context("Failed to open SQLite database")?;
-    progress.finish();
-    
-    let mut migration_conn = SqliteMigrationConnection::new(&mut conn);
-    let migration_config = config.to_parsql_migration_config();
-    let mut runner = MigrationRunner::with_config(migration_config);
-    
-    // Add all migrations
-    for migration in migrations {
-        runner.add_migration(Box::new(migration));
+    println!("{}", "-".repeat(72));
+    println!(
+        "Summary: {} file(s), {} error(s), {} warning(s), {} info",
+        results.len(),
+        total_errors,
+        total_warnings,
+        total_infos
+    );
+
+    if strict && total_errors > 0 {
+        anyhow::bail!("Strict DDL lint failed with {total_errors} error(s)");
     }
-    
-    // Perform rollback
-    let progress = Progress::new("Rolling back migrations");
-    let report = runner.rollback(&mut migration_conn, target_version)
-        .context("Failed to rollback migrations")?;
-    progress.finish();
-    
-    // Print report
-    if report.successful_count() > 0 {
-        utils::print_success(&format!("Rolled back {} migration(s)", report.successful_count()));
-        for result in &report.successful {
-            println!("  {} Version {} - {}", "↩".cyan(), result.version, result.name);
-        }
-    } else {
-        utils::print_info("No migrations to roll back");
-    }
-    
-    if report.failed_count() > 0 {
-        utils::print_error(&format!("Failed to rollback {} migration(s)", report.failed_count()));
-        for result in &report.failed {
-            println!("  {} Version {}: {}", 
-                "✗".red(), 
-                result.version, 
-                result.error.as_ref().unwrap_or(&"Unknown error".to_string())
-            );
-        }
-        anyhow::bail!("Some rollbacks failed");
-    }
-    
+
     Ok(())
 }

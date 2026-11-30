@@ -6,18 +6,21 @@ use std::time::Instant;
 
 /// Parse database URL and determine database type
 pub fn parse_database_url(url: &str) -> Result<DatabaseType> {
-    if url.starts_with("postgresql://") || url.starts_with("postgres://") {
+    if url.starts_with("scramdb://") {
+        Ok(DatabaseType::ScramDB)
+    } else if url.starts_with("postgresql://") || url.starts_with("postgres://") {
         Ok(DatabaseType::PostgreSQL)
     } else if url.starts_with("sqlite:") || url.ends_with(".db") || url.ends_with(".sqlite") {
         Ok(DatabaseType::SQLite)
     } else {
-        anyhow::bail!("Unsupported database URL format. Use postgresql:// or sqlite:")
+        anyhow::bail!("Unsupported database URL format. Use scramdb://, postgresql://, or sqlite:")
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum DatabaseType {
     PostgreSQL,
+    ScramDB,
     SQLite,
 }
 
@@ -25,6 +28,7 @@ impl DatabaseType {
     pub fn name(&self) -> &'static str {
         match self {
             DatabaseType::PostgreSQL => "PostgreSQL",
+            DatabaseType::ScramDB => "ScramDB",
             DatabaseType::SQLite => "SQLite",
         }
     }

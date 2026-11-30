@@ -2,45 +2,72 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
     #[serde(default)]
     pub migrations: MigrationConfig,
-    
+
     #[serde(default)]
     pub database: Option<DatabaseConfig>,
-    
+
+    #[serde(default)]
+    pub profiles: BTreeMap<String, ProfileConfig>,
+
     #[serde(skip)]
     pub database_url: Option<String>,
+
+    #[serde(skip)]
+    pub active_profile: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MigrationConfig {
     #[serde(default = "default_migrations_dir")]
     pub directory: String,
-    
+
     #[serde(default = "default_table_name")]
     pub table_name: String,
-    
+
     #[serde(default = "default_true")]
     pub transaction_per_migration: bool,
-    
+
     #[serde(default)]
     pub allow_out_of_order: bool,
-    
+
     #[serde(default = "default_true")]
     pub verify_checksums: bool,
-    
+
     #[serde(default)]
     pub auto_create_table: Option<bool>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatabaseConfig {
     pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProfileConfig {
+    #[serde(default)]
+    pub database_url: Option<String>,
+    #[serde(default)]
+    pub database: Option<DatabaseConfig>,
+    #[serde(default)]
+    pub directory: Option<String>,
+    #[serde(default)]
+    pub table_name: Option<String>,
+    #[serde(default)]
+    pub transaction_per_migration: Option<bool>,
+    #[serde(default)]
+    pub allow_out_of_order: Option<bool>,
+    #[serde(default)]
+    pub verify_checksums: Option<bool>,
+    #[serde(default)]
+    pub auto_create_table: Option<bool>,
 }
 
 impl MigrationConfig {
@@ -123,5 +150,51 @@ impl Config {
         let mut config = Config::default();
         config.migrations.directory = directory.to_string();
         config
+    }
+
+    /// Apply named configuration profile overrides onto this configuration.
+    pub fn apply_profile(&mut self, name: &str) -> Result<()> {
+        let Some(profile) = self.profiles.get(name).cloned() else {
+            let available = self.profile_names();
+            if available.is_empty() {
+                anyhow::bail!("Profile '{name}' not found (no profiles defined in parsql.toml)");
+            }
+            anyhow::bail!(
+                "Profile '{name}' not found. Available profiles: {}",
+                available.join(", ")
+            );
+        };
+
+        if let Some(url) = profile.database_url.or_else(|| profile.database.as_ref().map(|d| d.url.clone())) {
+            self.database_url = Some(url.clone());
+            self.database = Some(DatabaseConfig { url });
+        }
+        if let Some(dir) = profile.directory {
+            self.migrations.directory = dir;
+        }
+        if let Some(table) = profile.table_name {
+            self.migrations.table_name = table;
+        }
+        if let Some(tx) = profile.transaction_per_migration {
+            self.migrations.transaction_per_migration = tx;
+        }
+        if let Some(ooo) = profile.allow_out_of_order {
+            self.migrations.allow_out_of_order = ooo;
+        }
+        if let Some(verify) = profile.verify_checksums {
+            self.migrations.verify_checksums = verify;
+        }
+        if let Some(auto_create) = profile.auto_create_table {
+            self.migrations.auto_create_table = Some(auto_create);
+        }
+
+        self.active_profile = Some(name.to_string());
+        Ok(())
+    }
+
+    /// Return sorted profile names defined in configuration.
+    #[must_use]
+    pub fn profile_names(&self) -> Vec<String> {
+        self.profiles.keys().cloned().collect()
     }
 }

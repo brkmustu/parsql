@@ -1,218 +1,141 @@
-use rusqlite::{
-    types::{FromSql, ToSql},
-    Error, Row,
+// `'p` is required in `where T: SqlParams<dyn ToSql + 'p>` so borrowed `<'a>` entities compile.
+#![allow(clippy::needless_lifetimes)]
+
+pub use parsql_core::dialect::Sqlite;
+pub use parsql_core::error::{DbErrorKind, ParsqlError, ParsqlResult, Result};
+pub use parsql_core::traits::{
+    DynamicQuery, FromRow, ParamBatch, ParamRefs, Params, SqlCommand, SqlInsert, SqlParams,
+    SqlQuery, UpdateParams,
 };
+use rusqlite::{types::FromSql, Row, ToSql};
 
-/// Trait for generating SQL queries (for SELECT operations).
-/// This trait is implemented by the derive macro `Queryable`.
-pub trait SqlQuery<R> {
-    /// Returns the SQL query string.
-    fn query() -> String;
-}
-
-/// Trait for generating SQL commands (for INSERT/UPDATE/DELETE operations).
-/// This trait is implemented by the derive macros `Insertable`, `Updateable`, and `Deletable`.
-pub trait SqlCommand {
-    /// Returns the SQL command string.
-    fn query() -> String;
-}
-
-/// Trait for providing SQL parameters.
-/// This trait is implemented by the derive macro `SqlParams`.
-pub trait SqlParams {
-    /// Returns a vector of references to SQL parameters.
-    fn params(&self) -> Vec<&(dyn ToSql + Sync)>;
-}
-
-/// Trait for providing UPDATE parameters.
-/// This trait is implemented by the derive macro `UpdateParams`.
-pub trait UpdateParams {
-    /// Returns a vector of references to SQL parameters for UPDATE operations.
-    fn params(&self) -> Vec<&(dyn ToSql + Sync)>;
-}
-
-/// Trait for converting database rows to Rust structs.
-/// This trait is implemented by the derive macro `FromRow`.
-pub trait FromRow {
-    /// Converts a database row to a Rust struct.
-    ///
-    /// # Arguments
-    /// * `row` - A reference to a database row
-    ///
-    /// # Returns
-    /// * `Result<Self, Error>` - The converted struct or an error
-    fn from_row(row: &Row) -> Result<Self, Error>
-    where
-        Self: Sized;
-}
-
-/// CrudOps trait defines the CRUD (Create, Read, Update, Delete) operations
-/// that can be performed on a SQLite database.
-///
-/// This trait is implemented for the `rusqlite::Connection` struct, allowing
-/// CRUD operations to be called as extension methods on a connection.
-///
-/// # Example
-///
-/// ```rust,no_run
-/// use rusqlite::{Connection, Result};
-/// use parsql::sqlite::CrudOps;
-/// use parsql::sqlite::macros::{Insertable, SqlParams, Queryable, FromRow};
-///
-/// #[derive(Insertable, SqlParams)]
-/// #[table("users")]
-/// struct InsertUser {
-///     name: String,
-///     email: String,
-/// }
-///
-/// #[derive(Queryable, FromRow, SqlParams)]
-/// #[table("users")]
-/// #[where_clause("id = ?")]
-/// struct GetUser {
-///     id: i64,
-///     name: String,
-///     email: String,
-/// }
-///
-/// fn main() -> Result<()> {
-///     let conn = Connection::open("test.db")?;
-///    
-///     // Extension method for insert
-///     let insert_user = InsertUser {
-///         name: "John".to_string(),
-///         email: "john@example.com".to_string(),
-///     };
-///     let rows_affected = conn.insert(insert_user)?;
-///    
-///     // Extension method for get
-///     let get_user = GetUser {
-///         id: 1,
-///         name: String::new(),
-///         email: String::new(),
-///     };
-///     let user = conn.get(&get_user)?;
-///    
-///     println!("User: {:?}", user);
-///     Ok(())
-/// }
-/// ```
+/// Synchronous CRUD operations on a SQLite connection or transaction.
 pub trait CrudOps {
-    /// Inserts a new record into the SQLite database.
-    ///
-    /// # Arguments
-    /// * `entity` - Data object to be inserted (must implement SqlCommand and SqlParams traits)
-    ///
-    /// # Returns
-    /// * `Result<P, Error>` - On success, returns the inserted ID or return value; on failure, returns Error
-    fn insert<T: SqlCommand + SqlParams, P: for<'a> FromSql + Send + Sync>(
-        &self,
-        entity: T,
-    ) -> Result<P, Error>;
-
-    /// Updates records in the SQLite database.
-    ///
-    /// # Arguments
-    /// * `entity` - Data object containing the update information (must implement SqlCommand and UpdateParams traits)
-    ///
-    /// # Returns
-    /// * `Result<usize, Error>` - On success, returns the number of updated records; on failure, returns Error
-    fn update<T: SqlCommand + UpdateParams>(&self, entity: T) -> Result<usize, Error>;
-
-    /// Deletes records from the SQLite database.
-    ///
-    /// # Arguments
-    /// * `entity` - Data object containing delete conditions (must implement SqlCommand and SqlParams traits)
-    ///
-    /// # Returns
-    /// * `Result<usize, Error>` - On success, returns the number of deleted records; on failure, returns Error
-    fn delete<T: SqlCommand + SqlParams>(&self, entity: T) -> Result<usize, Error>;
-
-    /// Retrieves a single record from the SQLite database.
-    ///
-    /// # Arguments
-    /// * `params` - Query parameters (must implement SqlQuery and SqlParams traits)
-    ///
-    /// # Returns
-    /// * `Result<R, Error>` - On success, returns the retrieved record; on failure, returns Error
-    fn fetch<P, R>(&self, params: &P) -> Result<R, Error>
+    /// Inserts a record and returns the number of affected rows.
+    fn insert<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
     where
-        P: SqlQuery<R> + SqlParams,
-        R: FromRow;
+        T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>;
 
-    /// Retrieves multiple records from the SQLite database.
-    ///
-    /// # Arguments
-    /// * `params` - Query parameters (must implement SqlQuery and SqlParams traits)
-    ///
-    /// # Returns
-    /// * `Result<Vec<R>, Error>` - On success, returns a vector of records; on failure, returns Error
-    fn fetch_all<P, R>(&self, params: &P) -> Result<Vec<R>, Error>
+    /// Inserts a record and returns the `RETURNING` column (or `last_insert_rowid()` if omitted).
+    fn insert_returning<'p, T, P>(&self, entity: &'p T) -> ParsqlResult<P>
     where
-        P: SqlQuery<R> + SqlParams,
-        R: FromRow;
+        T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P: FromSql + Send + Sync;
 
-    /// Retrieves a single record from the SQLite database.
-    ///
-    /// # Deprecated
-    /// This function has been renamed to `fetch`. Please use `fetch` instead.
-    ///
-    /// # Arguments
-    /// * `entity` - Data object containing query parameters (must implement SqlQuery, FromRow, and SqlParams traits)
-    ///
-    /// # Returns
-    /// * `Result<T, Error>` - On success, returns the retrieved record; on failure, returns Error
-    #[deprecated(
-        since = "0.3.7",
-        note = "Renamed to `fetch`. Please use `fetch` function instead."
-    )]
-    fn get<T: SqlQuery<T> + FromRow + SqlParams>(&self, entity: &T) -> Result<T, Error> {
-        self.fetch(entity)
+    /// Inserts multiple records in chunked multi-row `INSERT` batches.
+    fn insert_many<'p, T>(&self, entities: &'p [T]) -> ParsqlResult<u64>
+    where
+        T: SqlInsert<Sqlite> + SqlParams<dyn ToSql + 'p>;
+
+    /// Updates records and returns the number of affected rows.
+    fn update<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
+    where
+        T: SqlCommand<Sqlite> + UpdateParams<dyn ToSql + 'p>;
+
+    /// Updates records with `RETURNING` and decodes the returned row, returning
+    /// [`ParsqlError::NotFound`] if zero rows matched.
+    fn update_returning<'p, T>(&self, entity: &'p T) -> ParsqlResult<T::Result>
+    where
+        T: SqlQuery<Sqlite> + UpdateParams<dyn ToSql + 'p>,
+        T::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>;
+
+    /// Updates records with `RETURNING` and decodes an optional returned row (`Ok(None)` if zero
+    /// rows matched).
+    fn update_returning_opt<'p, T>(&self, entity: &'p T) -> ParsqlResult<Option<T::Result>>
+    where
+        T: SqlQuery<Sqlite> + UpdateParams<dyn ToSql + 'p>,
+        T::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>;
+
+    /// Updates records and returns [`ParsqlError::Conflict`] when zero rows matched (optimistic lock).
+    fn update_optimistic<'p, T>(&self, entity: &'p T) -> ParsqlResult<()>
+    where
+        T: SqlCommand<Sqlite> + UpdateParams<dyn ToSql + 'p>,
+    {
+        let affected = self.update(entity)?;
+        ParsqlError::require_affected(
+            affected,
+            "optimistic lock conflict: row version mismatch or row not found",
+        )
     }
 
-    /// Retrieves multiple records from the SQLite database.
-    ///
-    /// # Deprecated
-    /// This function has been renamed to `fetch_all`. Please use `fetch_all` instead.
-    ///
-    /// # Arguments
-    /// * `entity` - Data object containing query parameters (must implement SqlQuery, FromRow, and SqlParams traits)
-    ///
-    /// # Returns
-    /// * `Result<Vec<T>, Error>` - A vector of retrieved records or an error
-    #[deprecated(
-        since = "0.3.7",
-        note = "Renamed to `fetch_all`. Please use `fetch_all` function instead."
-    )]
-    fn get_all<T: SqlQuery<T> + FromRow + SqlParams>(&self, entity: &T) -> Result<Vec<T>, Error> {
-        self.fetch_all(entity)
-    }
-
-    /// Executes a custom query and transforms the result using the provided function.
-    ///
-    /// # Arguments
-    /// * `entity` - Data object containing query parameters (must implement SqlQuery and SqlParams traits)
-    /// * `to_model` - Function to transform the database row into the desired type
-    ///
-    /// # Returns
-    /// * `Result<R, Error>` - On success, returns the transformed result; on failure, returns Error
-    fn select<T: SqlQuery<T> + SqlParams, F, R>(&self, entity: &T, to_model: F) -> Result<R, Error>
+    /// Deletes records and returns the number of affected rows.
+    fn delete<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
     where
-        F: Fn(&Row) -> Result<R, Error>;
+        T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>;
 
-    /// Executes a custom query and transforms all results using the provided function.
-    ///
-    /// # Arguments
-    /// * `entity` - Data object containing query parameters (must implement SqlQuery and SqlParams traits)
-    /// * `to_model` - Function to transform database rows into the desired type
-    ///
-    /// # Returns
-    /// * `Result<Vec<R>, Error>` - On success, returns a vector of transformed results; on failure, returns Error
-    fn select_all<T: SqlQuery<T> + SqlParams, F, R>(
-        &self,
-        entity: &T,
-        to_model: F,
-    ) -> Result<Vec<R>, Error>
+    /// Executes any static SQL command (`sql_exec!`, `INSERT`, `UPDATE`, `DELETE`) and returns
+    /// the number of affected rows.
+    fn exec<'p, T>(&self, command: &'p T) -> ParsqlResult<u64>
     where
-        F: Fn(&Row) -> Result<R, Error>;
+        T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>;
+
+    /// Fetches a single record, returning [`ParsqlError::NotFound`] if none matched.
+    fn fetch<'p, P>(&self, params: &'p P) -> ParsqlResult<P::Result>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>;
+
+    /// Fetches an optional single record (`Ok(None)` if no row matched).
+    fn fetch_optional<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>;
+
+    /// Alias for [`CrudOps::fetch_optional`], matching [`CrudOps::fetch_scalar_opt`].
+    fn fetch_one_opt<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>;
+
+    /// Fetches all matching records.
+    fn fetch_all<'p, P>(&self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>;
+
+    /// Executes a static query and decodes the first column of the first row as `P::Result`.
+    fn fetch_scalar<'p, P>(&self, params: &'p P) -> ParsqlResult<P::Result>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: FromSql;
+
+    /// Executes a static query and decodes an optional scalar (`P::Result`) from the first column
+    /// of the first row.
+    fn fetch_scalar_opt<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: FromSql;
+
+    /// Executes a static query and returns `true` if at least one row matched.
+    fn fetch_exists<'p, P>(&self, params: &'p P) -> ParsqlResult<bool>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>;
+
+    /// Executes a runtime dynamic [`DynamicQuery`] (`#[derive(Filterable)]`).
+    fn filter<'p, Q>(&self, query: &'p Q) -> ParsqlResult<Vec<Q::Result>>
+    where
+        Q: DynamicQuery<Sqlite, dyn ToSql + 'p>,
+        Q::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>;
+
+    /// Executes a `SELECT COUNT(*)` query derived from [`DynamicQuery`] (ignoring sort/pagination).
+    fn count<'p, Q>(&self, query: &'p Q) -> ParsqlResult<i64>
+    where
+        Q: DynamicQuery<Sqlite, dyn ToSql + 'p>;
+
+    /// Executes a `SELECT 1 ... LIMIT 1` existence check derived from [`DynamicQuery`].
+    fn exists<'p, Q>(&self, query: &'p Q) -> ParsqlResult<bool>
+    where
+        Q: DynamicQuery<Sqlite, dyn ToSql + 'p>;
+
+    /// Executes a static query and maps a single row with `to_model`.
+    fn select<'p, P, F, R>(&self, params: &'p P, to_model: F) -> ParsqlResult<R>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        F: FnMut(&Row<'_>) -> ParsqlResult<R>;
+
+    /// Executes a static query and maps all rows with `to_model`.
+    fn select_all<'p, P, F, R>(&self, params: &'p P, to_model: F) -> ParsqlResult<Vec<R>>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        F: FnMut(&Row<'_>) -> ParsqlResult<R>;
 }

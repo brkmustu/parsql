@@ -11,10 +11,7 @@ fn test_parse_database_url_postgresql() {
     let url = "postgresql://localhost/test";
     let db_type = parse_database_url(url).unwrap();
     
-    match db_type {
-        DatabaseType::PostgreSQL => assert!(true),
-        _ => panic!("Expected PostgreSQL"),
-    }
+    assert!(matches!(db_type, DatabaseType::PostgreSQL));
     
     assert_eq!(db_type.name(), "PostgreSQL");
 }
@@ -24,10 +21,16 @@ fn test_parse_database_url_postgres() {
     let url = "postgres://user:pass@localhost:5432/mydb";
     let db_type = parse_database_url(url).unwrap();
     
-    match db_type {
-        DatabaseType::PostgreSQL => assert!(true),
-        _ => panic!("Expected PostgreSQL"),
-    }
+    assert!(matches!(db_type, DatabaseType::PostgreSQL));
+}
+
+#[test]
+fn test_parse_database_url_scramdb() {
+    let url = "scramdb://scramdb@localhost:5432/analytics";
+    let db_type = parse_database_url(url).unwrap();
+
+    assert!(matches!(db_type, DatabaseType::ScramDB));
+    assert_eq!(db_type.name(), "ScramDB");
 }
 
 #[test]
@@ -41,10 +44,7 @@ fn test_parse_database_url_sqlite() {
     
     for url in test_urls {
         let db_type = parse_database_url(url).unwrap();
-        match db_type {
-            DatabaseType::SQLite => assert!(true),
-            _ => panic!("Expected SQLite for URL: {}", url),
-        }
+        assert!(matches!(db_type, DatabaseType::SQLite), "Expected SQLite for URL: {}", url);
         assert_eq!(db_type.name(), "SQLite");
     }
 }
@@ -196,6 +196,7 @@ fn test_progress_timing() {
 // primarily for user interface and are better tested through integration tests.
 
 #[test]
+#[allow(clippy::clone_on_copy)]
 fn test_database_type_clone_copy() {
     let db_type = DatabaseType::PostgreSQL;
     let copied = db_type;

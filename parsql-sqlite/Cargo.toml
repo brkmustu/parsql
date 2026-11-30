@@ -1,24 +1,31 @@
 [package]
 name = "parsql-sqlite"
-description = "Parsql için sqlite entegrasyonunu sağlayan küfedir."
+description = "Synchronous SQLite integration for parsql."
 version.workspace = true
 license.workspace = true
 edition.workspace = true
 authors.workspace = true
 repository.workspace = true
+categories.workspace = true
+keywords.workspace = true
 
 [dependencies]
+parsql-core = { workspace = true, features = ["sqlite"] }
+parsql-macros = { workspace = true }
 rusqlite = { version = "0.37.0", features = ["bundled"] }
-# parsql-macros = { version = "0.4.0", features = ["sqlite"] }
+tokio = { version = "1.41.1", features = ["rt", "sync"], optional = true }
+async-trait = { version = "0.1.88", optional = true }
 
-[dependencies.parsql-macros]
-workspace = true
-features = ["sqlite"]
+[features]
+default = []
+tracing = ["parsql-core/tracing"]
+tokio = ["dep:tokio", "dep:async-trait"]
 
 [dev-dependencies]
 criterion = { version = "0.5.1", features = ["html_reports"] }
-nanoid = "0.4.0"
-parsql = { path = "../" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.41.1", features = ["rt-multi-thread", "macros"] }
 
 [[bench]]
 name = "sqlite_benches"
@@ -26,3 +33,6 @@ harness = false
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

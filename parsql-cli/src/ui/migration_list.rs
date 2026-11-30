@@ -1,142 +1,190 @@
-//! Migration list view component
+//! Migration list widget with format, checksum, and lint status badges.
 
+use super::theme::ModernTheme;
+use parsql_migrations::{DetailedMigrationStatus, MigrationFormat};
 use ratatui::{
-    layout::{Constraint, Rect},
+    layout::Rect,
     style::{Modifier, Style},
-    widgets::{Block, Borders, Cell, Row, Table, TableState},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, ListItem, ListState},
     Frame,
 };
-use crate::ui::theme::ModernTheme;
-use crate::ui::migration_loader::MigrationStatus;
 
-#[derive(Debug, Clone)]
-pub struct MigrationInfo {
-    pub version: i64,
-    pub name: String,
-    pub applied: bool,
-    pub applied_at: Option<String>,
-    pub checksum: Option<String>,
+/// Scrollable list of migrations rendered in the left pane.
+pub struct MigrationListWidget {
+    migrations: Vec<DetailedMigrationStatus>,
+    state: ListState,
+    selected_index: usize,
 }
 
-pub struct MigrationListView {
-    pub migrations: Vec<MigrationInfo>,
-    state: TableState,
-}
-
-impl MigrationListView {
+impl MigrationListWidget {
+    /// Creates an empty migration list widget.
+    #[must_use]
     pub fn new() -> Self {
-        // Start with empty migrations list
-        // Will be populated when connected to a database
-        let migrations = vec![];
-        let state = TableState::default();
-        
-        Self { migrations, state }
+        Self {
+            migrations: Vec::new(),
+            state: ListState::default(),
+            selected_index: 0,
+        }
     }
-    
-    pub fn set_migrations(&mut self, statuses: Vec<MigrationStatus>) {
-        self.migrations = statuses.into_iter().map(|s| MigrationInfo {
-            version: s.version,
-            name: s.name,
-            applied: s.applied,
-            applied_at: s.applied_at,
-            checksum: None, // TODO: Load checksums
-        }).collect();
-        
-        // Reset selection if needed
-        if self.state.selected().map(|i| i >= self.migrations.len()).unwrap_or(false) {
+
+    /// Replaces the displayed migration list while preserving selection when possible.
+    pub fn set_migrations(&mut self, migrations: Vec<DetailedMigrationStatus>) {
+        self.migrations = migrations;
+        if self.migrations.is_empty() {
+            self.selected_index = 0;
             self.state.select(None);
+        } else {
+            self.selected_index = self.selected_index.min(self.migrations.len() - 1);
+            self.state.select(Some(self.selected_index));
         }
     }
-    
-    pub fn get_selected_version(&self) -> Option<i64> {
-        self.state.selected().and_then(|i| self.migrations.get(i).map(|m| m.version))
-    }
-    
-    pub fn get_pending_count(&self) -> usize {
-        self.migrations.iter().filter(|m| !m.applied).count()
-    }
-    
+
     pub fn next(&mut self) {
-        if self.migrations.is_empty() {
-            return;
+        if !self.migrations.is_empty() {
+            self.selected_index = (self.selected_index + 1) % self.migrations.len();
+            self.state.select(Some(self.selected_index));
         }
-        
-        let i = match self.state.selected() {
-            Some(i) => {
-                if i >= self.migrations.len() - 1 {
-                    0
-                } else {
-                    i + 1
-                }
-            }
-            None => 0,
-        };
-        self.state.select(Some(i));
     }
-    
+
     pub fn previous(&mut self) {
+        if !self.migrations.is_empty() {
+            self.selected_index = if self.selected_index == 0 {
+                self.migrations.len() - 1
+            } else {
+                self.selected_index - 1
+            };
+            self.state.select(Some(self.selected_index));
+        }
+    }
+
+    #[must_use]
+    pub fn selected(&self) -> Option<&DetailedMigrationStatus> {
+        self.migrations.get(self.selected_index)
+    }
+
+    #[must_use]
+    pub fn items(&self) -> &[DetailedMigrationStatus] {
+        &self.migrations
+    }
+
+    #[must_use]
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let total = self.migrations.len();
+        let applied = self.migrations.iter().filter(|m| m.applied).count();
+        let pending = total.saturating_sub(applied);
+        (total, applied, pending)
+    }
+
+    pub fn render(&mut self, f: &mut Frame, area: Rect, focused: bool) {
+        let border_color = if focused {
+            ModernTheme::BORDER_FOCUSED
+        } else {
+            ModernTheme::BORDER_PRIMARY
+        };
+
         if self.migrations.is_empty() {
+            let empty_item = ListItem::new(Line::from(Span::styled(
+                "No migrations found. Use '/create <name>' to scaffold one.",
+                Style::default().fg(ModernTheme::TEXT_DIM),
+            )));
+            let list = List::new(vec![empty_item]).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(border_color))
+                    .title(" Migrations (0) ")
+                    .style(Style::default().bg(ModernTheme::BG_SECONDARY)),
+            );
+            f.render_widget(list, area);
             return;
         }
-        
-        let i = match self.state.selected() {
-            Some(i) => {
-                if i == 0 {
-                    self.migrations.len() - 1
-                } else {
-                    i - 1
-                }
-            }
-            None => 0,
-        };
-        self.state.select(Some(i));
-    }
-    
-    pub fn render(&mut self, f: &mut Frame, area: Rect) {
-        let header_cells = ["Version", "Name", "Status", "Applied At", "Checksum"]
+
+        let items: Vec<ListItem> = self
+            .migrations
             .iter()
-            .map(|h| Cell::from(*h).style(Style::default().fg(ModernTheme::TEXT_PRIMARY).add_modifier(Modifier::BOLD)));
-        
-        let header = Row::new(header_cells)
-            .style(Style::default())
-            .height(1);
-        
-        let rows = self.migrations.iter().map(|migration| {
-            let status = if migration.applied {
-                Cell::from("✓ Applied").style(Style::default().fg(ModernTheme::ACCENT_SUCCESS))
-            } else {
-                Cell::from("⏳ Pending").style(Style::default().fg(ModernTheme::ACCENT_WARNING))
-            };
-            
-            Row::new(vec![
-                Cell::from(migration.version.to_string()),
-                Cell::from(migration.name.clone()),
-                status,
-                Cell::from(migration.applied_at.as_deref().unwrap_or("-")),
-                Cell::from(migration.checksum.as_deref().unwrap_or("-")),
-            ])
-            .height(1)
-        });
-        
-        let widths = [
-            Constraint::Length(8),
-            Constraint::Min(20),
-            Constraint::Length(12),
-            Constraint::Length(20),
-            Constraint::Length(10),
-        ];
-        
-        let table = Table::new(rows, widths)
-            .header(header)
-            .block(Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(ModernTheme::BORDER_PRIMARY))
-                .title("Migrations")
-                .title_style(Style::default().fg(ModernTheme::TEXT_PRIMARY).add_modifier(Modifier::BOLD))
-                .style(Style::default().bg(ModernTheme::BG_SECONDARY)))
-            .row_highlight_style(Style::default().bg(ModernTheme::BG_TERTIARY).add_modifier(Modifier::BOLD))
+            .map(|m| {
+                let (state_icon, state_color) = if m.applied {
+                    ("✓", ModernTheme::ACCENT_SUCCESS)
+                } else {
+                    ("○", ModernTheme::ACCENT_WARNING)
+                };
+
+                let format_badge = match m.format {
+                    MigrationFormat::Parsql => "parsql",
+                    MigrationFormat::Sqlx => "sqlx  ",
+                    MigrationFormat::Diesel => "diesel",
+                };
+
+                let checksum_span = match m.checksum_matches {
+                    Some(true) => Span::styled(" [sha:ok]", Style::default().fg(ModernTheme::ACCENT_SUCCESS)),
+                    Some(false) => Span::styled(
+                        " [sha:MISMATCH]",
+                        Style::default()
+                            .fg(ModernTheme::ACCENT_ERROR)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    None => Span::raw(""),
+                };
+
+                let lint_span = if m.lint.error_count > 0 {
+                    Span::styled(
+                        format!(" [!{}E]", m.lint.error_count),
+                        Style::default()
+                            .fg(ModernTheme::ACCENT_ERROR)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else if m.lint.warning_count > 0 {
+                    Span::styled(
+                        format!(" [~{}W]", m.lint.warning_count),
+                        Style::default().fg(ModernTheme::ACCENT_WARNING),
+                    )
+                } else {
+                    Span::styled(" [ok]", Style::default().fg(ModernTheme::TEXT_DIM))
+                };
+
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("{state_icon} "),
+                        Style::default().fg(state_color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{} ", m.version),
+                        Style::default().fg(ModernTheme::TEXT_DIM),
+                    ),
+                    Span::styled(&m.name, Style::default().fg(ModernTheme::TEXT_PRIMARY)),
+                    Span::styled(
+                        format!(" [{format_badge}]"),
+                        Style::default().fg(ModernTheme::ACCENT_INFO),
+                    ),
+                    checksum_span,
+                    lint_span,
+                ]))
+            })
+            .collect();
+
+        let (total, applied, pending) = self.counts();
+        let title = format!(" Migrations ({total}: {applied} applied, {pending} pending) ");
+
+        let list = List::new(items)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(border_color))
+                    .title(title)
+                    .title_style(
+                        Style::default()
+                            .fg(ModernTheme::TEXT_PRIMARY)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .style(Style::default().bg(ModernTheme::BG_SECONDARY)),
+            )
+            .highlight_style(
+                Style::default()
+                    .bg(ModernTheme::BG_TERTIARY)
+                    .add_modifier(Modifier::BOLD),
+            )
             .highlight_symbol("▶ ");
-        
-        f.render_stateful_widget(table, area, &mut self.state);
+
+        f.render_stateful_widget(list, area, &mut self.state);
     }
 }

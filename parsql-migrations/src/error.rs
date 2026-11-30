@@ -75,9 +75,16 @@ pub type Result<T> = std::result::Result<T, MigrationError>;
 // Database-specific error conversions
 // Note: postgres::Error and tokio_postgres::Error are the same type,
 // so we only need one implementation
-#[cfg(any(feature = "postgres", feature = "tokio-postgres"))]
+#[cfg(feature = "postgres")]
 impl From<postgres::Error> for MigrationError {
     fn from(err: postgres::Error) -> Self {
+        Self::DatabaseError(err.to_string())
+    }
+}
+
+#[cfg(all(feature = "tokio-postgres", not(feature = "postgres")))]
+impl From<tokio_postgres::Error> for MigrationError {
+    fn from(err: tokio_postgres::Error) -> Self {
         Self::DatabaseError(err.to_string())
     }
 }
@@ -92,7 +99,7 @@ impl From<rusqlite::Error> for MigrationError {
 #[cfg(feature = "deadpool-postgres")]
 impl From<deadpool_postgres::PoolError> for MigrationError {
     fn from(err: deadpool_postgres::PoolError) -> Self {
-        Self::DatabaseError(format!("Connection pool error: {}", err))
+        Self::DatabaseError(format!("Connection pool error: {err}"))
     }
 }
 

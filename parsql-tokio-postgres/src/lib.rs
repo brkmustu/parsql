@@ -1,193 +1,177 @@
 //! # parsql-tokio-postgres
-//! 
-//! Asynchronous PostgreSQL integration for parsql using tokio-postgres.
-//! This crate provides async/await APIs for working with PostgreSQL databases.
-//! 
-//! ## Features
-//! 
-//! - Asynchronous PostgreSQL operations
-//! - Automatic SQL query generation
-//! - Secure parameter management
-//! - Generic CRUD operations
-//! - Deadpool connection pool support
-//! - SQL Injection protection
-//! - Detailed error reporting
-//! 
-//! ## Usage
-//! 
-//! ```rust,no_run
-//! use tokio_postgres::{NoTls, Error};
-//! use parsql::tokio_postgres::{CrudOps};
-//! use parsql::macros::{Insertable, Queryable, SqlParams, FromRow};
-//! 
-//! #[derive(Insertable, SqlParams)]
-//! #[table("users")]
-//! pub struct InsertUser {
-//!     pub name: String,
-//!     pub email: String,
-//! }
-//! 
-//! #[derive(Queryable, SqlParams, FromRow)]
-//! #[table("users")]
-//! #[where_clause("id = $")]
-//! pub struct GetUser {
-//!     pub id: i32,
-//!     pub name: String,
-//!     pub email: String,
-//! }
-//! 
-//! impl GetUser {
-//!     pub fn new(id: i32) -> Self {
-//!         Self {
-//!             id,
-//!             name: Default::default(),
-//!             email: Default::default(),
-//!         }
-//!     }
-//! }
-//! 
-//! #[tokio::main]
-//! async fn main() -> Result<(), Error> {
-//!     let (client, connection) = tokio_postgres::connect(
-//!         "host=localhost user=postgres dbname=test",
-//!         NoTls,
-//!     ).await?;
-//!     
-//!     tokio::spawn(async move {
-//!         if let Err(e) = connection.await {
-//!             eprintln!("Connection error: {}", e);
-//!         }
-//!     });
-//!     
-//!     // Insert a new user
-//!     let insert_user = InsertUser {
-//!         name: "John".to_string(),
-//!         email: "john@example.com".to_string(),
-//!     };
-//!     
-//!     // Extension method style
-//!     let id = client.insert(insert_user).await?;
-//!     
-//!     // Get the user back
-//!     let get_user = GetUser::new(id as i32);
-//!     let user = client.fetch(get_user).await?;
-//!     
-//!     println!("User: {:?}", user);
-//!     Ok(())
-//! }
-//! ```
 //!
-//! The trait-based extension methods can also be used with client objects from deadpool-postgres:
-//!
-//! ```rust,no_run
-//! use parsql::tokio_postgres::CrudOps;
-//! use deadpool_postgres::{Config, Pool};
-//! use tokio_postgres::NoTls;
-//!
-//! async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//!     let mut cfg = Config::new();
-//!     cfg.host = Some("localhost".to_string());
-//!     cfg.user = Some("postgres".to_string());
-//!     
-//!     let pool = cfg.create_pool(None, NoTls)?;
-//!     
-//!     // Get client from pool
-//!     let client = pool.get().await?;
-//!     
-//!     // Use extension methods
-//!     let users = client.fetch_all(active_users_query).await?;
-//!     
-//!     Ok(())
-//! }
-//! ```
+//! Asynchronous PostgreSQL integration for `parsql` using `tokio-postgres`.
 
 pub mod crud_ops;
-pub mod traits;
 pub mod macros;
-
-/// Transaction support module 
-/// 
-/// This module provides support for database transactions, including:
-/// - Transaction management functions
-/// - Implementation of `CrudOps` trait for `Transaction` objects
-/// - Helper functions for working with transactions
-///
-/// There are two ways to use transactions:
-/// 1. Using the `CrudOps` trait methods directly on a `Transaction` object
-/// 2. Using the transaction helper functions from the `transactional` module
-///
-/// ```rust,no_run
-/// use tokio_postgres::{NoTls, Error};
-/// use parsql::tokio_postgres::{CrudOps, transactional};
-/// use parsql::macros::{Insertable, SqlParams};
-/// 
-/// #[derive(Insertable, SqlParams)]
-/// #[table("users")]
-/// struct InsertUser {
-///     name: String,
-///     email: String,
-/// }
-/// 
-/// #[tokio::main]
-/// async fn main() -> Result<(), Error> {
-///     let (mut client, connection) = tokio_postgres::connect("", NoTls).await?;
-///     tokio::spawn(async move { connection.await; });
-///     
-///     // Approach 1: CrudOps trait on Transaction
-///     let tx = client.transaction().await?;
-///     let rows = tx.insert(InsertUser {
-///         name: "John".to_string(),
-///         email: "john@example.com".to_string(),
-///     }).await?;
-///     tx.commit().await?;
-///     
-///     // Approach 2: Helper functions
-///     let tx = transactional::begin(&mut client).await?;
-///     let (tx, rows) = transactional::tx_insert(tx, InsertUser {
-///         name: "Jane".to_string(),
-///         email: "jane@example.com".to_string(),
-///     }).await?;
-///     tx.commit().await?;
-///     
-///     Ok(())
-/// }
-/// ```
+pub mod traits;
 pub mod transaction_ops;
 
-// Re-export tokio-postgres types that might be needed
-pub use tokio_postgres::{types::ToSql, Row, Error, Client};
+pub use parsql_core;
+#[doc(hidden)]
+pub mod __private {
+    pub use parsql_macros;
+}
+pub use tokio_postgres::types::ToSql as PgToSql;
+pub use tokio_postgres::{Client, NoTls, Row as PgRow, Transaction};
+
+pub use crud_ops::{
+    count, delete, exec, exists, fetch, fetch_all, fetch_exists, fetch_one_opt, fetch_optional,
+    fetch_scalar, fetch_scalar_opt, filter, insert, insert_many, insert_returning, select,
+    select_all, update, update_optimistic, update_returning, update_returning_opt,
+};
 pub use macros::*;
-// Re-export crud operations
-pub use crate::crud_ops::{
-    insert,
-    update,
-    delete,
-    fetch,
-    fetch_all,
-    select,
-    select_all
-};
-
-// Geriye dönük uyumluluk için eski fonksiyonları deprecated olarak dışa aktaralım
-#[allow(deprecated)]
-pub use crate::crud_ops::{
-    get,
-    get_all
-};
-
-/// Re-export transaction modules
-/// 
-/// This provides easy access to transaction functions via `transactional` namespace.
-/// Functions include:
-/// - `begin`: Begin a new transaction
-/// - `tx_insert`: Insert a record within a transaction
-/// - `tx_update`: Update records within a transaction
-/// - `tx_delete`: Delete records within a transaction
-/// - `tx_fetch`: Get a single record within a transaction  
-/// - `tx_fetch_all`: Get multiple records within a transaction
-/// - `tx_select`: Execute a custom query and transform a single result within a transaction
-/// - `tx_select_all`: Execute a custom query and transform multiple results within a transaction
-/// - `tx_get`: (Deprecated) Get a single record within a transaction
-/// - `tx_get_all`: (Deprecated) Get multiple records within a transaction
 pub use transaction_ops as transactional;
 
+/// Convenient asynchronous `tokio-postgres` prelude exporting core traits, macros, and row/param aliases.
+pub mod prelude {
+    pub use crate::crud_ops::{
+        count, delete, exec, exists, fetch, fetch_all, fetch_exists, fetch_one_opt,
+        fetch_optional, fetch_scalar, fetch_scalar_opt, filter, insert, insert_many,
+        insert_returning, select, select_all, update, update_optimistic, update_returning,
+        update_returning_opt,
+    };
+    pub use crate::macros::*;
+    pub use crate::traits::{
+        CrudOps, DbErrorKind, DynamicQuery, FromRow, ParamBatch, ParamRefs, Params, ParsqlError,
+        ParsqlResult, Postgres, SqlCommand, SqlInsert, SqlParams, SqlQuery, UpdateParams,
+    };
+    pub use crate::transactional;
+    pub use crate::{Client, NoTls, PgRow, PgToSql, Transaction};
+    pub use parsql_core;
+    pub use parsql_core::prelude::*;
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::prelude::*;
+
+    #[derive(FromRow)]
+    #[allow(dead_code)]
+    struct UserRow {
+        id: i64,
+        name: String,
+    }
+
+    #[derive(Queryable, SqlParams)]
+    #[table("users")]
+    #[result(UserRow)]
+    #[where_clause("id = :id")]
+    struct GetUser {
+        id: i64,
+    }
+
+    #[derive(Filterable, Default)]
+    #[table("users")]
+    #[result(UserRow)]
+    #[order_by_allowed("id")]
+    struct UserFilter {
+        #[filter(op = "ilike")]
+        name: Option<String>,
+        #[sort]
+        sort: Option<SortSpec>,
+    }
+
+    #[test]
+    fn test_tokio_postgres_sql_generation() {
+        assert_eq!(
+            <GetUser as SqlQuery<Postgres>>::SQL,
+            "SELECT * FROM \"users\" WHERE id = $1"
+        );
+        let q = UserFilter {
+            name: Some("%ali%".into()),
+            sort: Some(SortSpec::asc("id")),
+        };
+        let (sql, params) = q.build_query().unwrap();
+        assert_eq!(
+            sql,
+            "SELECT * FROM \"users\" WHERE \"name\" ILIKE $1 ORDER BY \"id\" ASC"
+        );
+        assert_eq!(params.len(), 1);
+    }
+
+    #[derive(Updateable, UpdateParams)]
+    #[table("users")]
+    #[update("name")]
+    #[where_clause("id = :id")]
+    #[returning("id, name")]
+    #[result(UserRow)]
+    struct UpdateUserReturning<'a> {
+        id: i64,
+        name: &'a str,
+    }
+
+    #[derive(Deletable, SqlParams)]
+    #[table("users")]
+    #[where_clause("id = :id")]
+    #[returning("id, name")]
+    #[result((i64, String))]
+    struct DeleteUserReturning {
+        id: i64,
+    }
+
+    #[test]
+    fn test_tokio_postgres_returning_macros_and_send_futures() {
+        assert_eq!(
+            <UpdateUserReturning<'_> as SqlQuery<Postgres>>::SQL,
+            "UPDATE \"users\" SET \"name\" = $1 WHERE id = $2 RETURNING \"id\", \"name\""
+        );
+        assert_eq!(
+            <DeleteUserReturning as SqlQuery<Postgres>>::SQL,
+            "DELETE FROM \"users\" WHERE id = $1 RETURNING \"id\", \"name\""
+        );
+
+        fn assert_send<F: std::future::Future + Send>(_: F) {}
+
+        async fn one_step_ops(client: &Client, tx: &Transaction<'_>) -> ParsqlResult<()> {
+            let _: UserRow = fetch(
+                client,
+                &sql_query!("SELECT id, name FROM users WHERE id = :id" => UserRow, id = 1i64),
+            )
+            .await?;
+            let _: u64 = exec(
+                client,
+                &sql_exec!("DELETE FROM users WHERE id = :id", id = 1i64),
+            )
+            .await?;
+            let _: UserRow = update_returning(
+                client,
+                &UpdateUserReturning {
+                    id: 1,
+                    name: "alice",
+                },
+            )
+            .await?;
+            let _: Option<UserRow> = update_returning_opt(
+                client,
+                &UpdateUserReturning {
+                    id: 1,
+                    name: "bob",
+                },
+            )
+            .await?;
+            let _: Option<(i64, String)> = fetch_optional(client, &DeleteUserReturning { id: 1 }).await?;
+            let _: UserRow = transactional::tx_update_returning(
+                tx,
+                &UpdateUserReturning {
+                    id: 1,
+                    name: "carol",
+                },
+            )
+            .await?;
+            let _: Option<UserRow> = transactional::tx_update_returning_opt(
+                tx,
+                &UpdateUserReturning {
+                    id: 1,
+                    name: "dave",
+                },
+            )
+            .await?;
+            Ok(())
+        }
+
+        let _check = |client: &Client, tx: &Transaction<'_>| {
+            assert_send(one_step_ops(client, tx));
+        };
+    }
+}

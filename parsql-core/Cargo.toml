@@ -1,0 +1,31 @@
+[package]
+name = "parsql-core"
+description = "Core dialect-aware traits, error types, and zero-overhead dynamic query primitives for parsql."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+categories.workspace = true
+keywords.workspace = true
+
+[dependencies]
+thiserror = "2.0"
+tracing = { version = "0.1", optional = true }
+tokio-postgres = { version = "0.7", optional = true }
+rusqlite = { version = "0.37.0", default-features = false, optional = true }
+
+[features]
+default = []
+tracing = ["dep:tracing"]
+tokio-postgres = ["dep:tokio-postgres"]
+sqlite = ["dep:rusqlite"]
+
+[dev-dependencies]
+rusqlite = { version = "0.37.0", features = ["bundled"] }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

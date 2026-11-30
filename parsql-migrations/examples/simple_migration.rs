@@ -40,10 +40,10 @@ impl TestDb {
             if let Some(table_name) = sql.split_whitespace().nth(2) {
                 self.tables.insert(table_name.to_string(), Vec::new());
             }
-        } else if sql.starts_with("DROP TABLE") {
-            if let Some(table_name) = sql.split_whitespace().nth(4) {
-                self.tables.remove(table_name);
-            }
+        } else if sql.starts_with("DROP TABLE")
+            && let Some(table_name) = sql.split_whitespace().nth(4)
+        {
+            self.tables.remove(table_name);
         }
         
         Ok(())

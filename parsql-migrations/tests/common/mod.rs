@@ -64,6 +64,7 @@ impl TestConnection {
         }
     }
     
+    #[allow(dead_code)]
     pub fn with_failure(mut self) -> Self {
         self.should_fail = true;
         self
@@ -104,17 +105,17 @@ impl MigrationConnection for TestConnection {
         // Simulate migration table operations
         if sql.contains("INSERT INTO") && sql.contains("parsql_migrations") {
             // Parse version from SQL (simplified)
-            if let Some(version_str) = sql.split('(').nth(2).and_then(|s| s.split(',').next()) {
-                if let Ok(version) = version_str.trim().parse::<i64>() {
-                    let record = MigrationRecord {
-                        version,
-                        name: format!("migration_{}", version),
-                        applied_at: chrono::Utc::now(),
-                        checksum: Some(format!("checksum_{}", version)),
-                        execution_time_ms: Some(100),
-                    };
-                    self.migrations.lock().unwrap().insert(version, record);
-                }
+            if let Some(version_str) = sql.split('(').nth(2).and_then(|s| s.split(',').next())
+                && let Ok(version) = version_str.trim().parse::<i64>()
+            {
+                let record = MigrationRecord {
+                    version,
+                    name: format!("migration_{}", version),
+                    applied_at: chrono::Utc::now(),
+                    checksum: Some(format!("checksum_{}", version)),
+                    execution_time_ms: Some(100),
+                };
+                self.migrations.lock().unwrap().insert(version, record);
             }
         }
         

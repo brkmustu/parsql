@@ -1,200 +1,136 @@
-use async_trait::async_trait;
-use postgres::types::FromSql;
-use std::fmt::Debug;
-use tokio_postgres::types::ToSql;
-use tokio_postgres::{Error, Row};
+pub use parsql_core::dialect::Postgres;
+pub use parsql_core::error::{DbErrorKind, ParsqlError, ParsqlResult, Result};
+pub use parsql_core::traits::{
+    DynamicQuery, FromRow, ParamBatch, ParamRefs, Params, SqlCommand, SqlInsert, SqlParams,
+    SqlQuery, UpdateParams,
+};
+use tokio_postgres::{
+    types::{FromSql, ToSql},
+    Row,
+};
 
-/// Trait for generating SQL queries (for SELECT operations).
-/// This trait is implemented by the derive macro `Queryable`.
-pub trait SqlQuery<R> {
-    /// Returns the SQL query string.
-    fn query() -> String;
-}
-
-/// Trait for generating SQL commands (for INSERT/UPDATE/DELETE operations).
-/// This trait is implemented by the derive macros `Insertable`, `Updateable`, and `Deletable`.
-pub trait SqlCommand {
-    /// Returns the SQL command string.
-    fn query() -> String;
-}
-
-/// Trait for providing SQL parameters.
-/// This trait is implemented by the derive macro `SqlParams`.
-pub trait SqlParams {
-    /// Returns a vector of references to SQL parameters.
-    fn params(&self) -> Vec<&(dyn ToSql + Sync)>;
-}
-
-/// Trait for providing UPDATE parameters.
-/// This trait is implemented by the derive macro `UpdateParams`.
-pub trait UpdateParams {
-    /// Returns a vector of references to SQL parameters for UPDATE operations.
-    fn params(&self) -> Vec<&(dyn ToSql + Sync)>;
-}
-
-/// Trait for converting database rows to Rust structs.
-/// This trait is implemented by the derive macro `FromRow`.
-pub trait FromRow {
-    /// Converts a database row to a Rust struct.
-    ///
-    /// # Arguments
-    /// * `row` - A reference to a database row
-    ///
-    /// # Returns
-    /// * `Result<Self, Error>` - The converted struct or an error
-    fn from_row(row: &Row) -> Result<Self, Error>
-    where
-        Self: Sized;
-}
-
-/// CrudOps trait'i, Pool nesnesi için CRUD işlemlerini extension method olarak sağlar.
-/// Bu trait, Pool üzerinde doğrudan CRUD işlemlerini çağırmayı mümkün kılar.
-#[async_trait]
+/// Asynchronous CRUD operations on a `deadpool_postgres::Pool` or `Transaction`.
+#[async_trait::async_trait]
 pub trait CrudOps {
-    /// Veritabanına yeni bir kayıt ekler.
-    async fn insert<T, P: for<'a> FromSql<'a> + Send + Sync>(&self, entity: T) -> Result<P, Error>
+    /// Inserts a record and returns the number of affected rows.
+    async fn insert<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
     where
-        T: SqlCommand + SqlParams + Send + Sync;
+        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync;
 
-    /// Veritabanındaki mevcut bir kaydı günceller.
-    async fn update<T>(&self, entity: T) -> Result<u64, Error>
+    /// Inserts a record with `RETURNING` and decodes the first returned column.
+    async fn insert_returning<'p, T, P>(&self, entity: &'p T) -> ParsqlResult<P>
     where
-        T: SqlCommand + UpdateParams + Send + Sync;
+        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        P: for<'a> FromSql<'a> + Send + Sync;
 
-    /// Veritabanından bir kaydı siler.
-    async fn delete<T>(&self, entity: T) -> Result<u64, Error>
+    /// Inserts multiple records in chunked multi-row `INSERT` batches.
+    async fn insert_many<'p, T>(&self, entities: &'p [T]) -> ParsqlResult<u64>
     where
-        T: SqlCommand + SqlParams + Send + Sync;
+        T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync;
 
-    /// Belirtilen kriterlere uygun tek bir kaydı getirir.
-    async fn fetch<P, R>(&self, params: &P) -> Result<R, Error>
+    /// Updates records and returns the number of affected rows.
+    async fn update<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
     where
-        P: SqlQuery<R> + SqlParams + Send + Sync,
-        R: FromRow + Send + Sync;
+        T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync;
 
-    /// Belirtilen kriterlere uygun tüm kayıtları getirir.
-    async fn fetch_all<P, R>(&self, params: &P) -> Result<Vec<R>, Error>
+    /// Updates records with `RETURNING` and decodes the returned row, returning
+    /// [`ParsqlError::NotFound`] if zero rows matched.
+    async fn update_returning<'p, T>(&self, entity: &'p T) -> ParsqlResult<T::Result>
     where
-        P: SqlQuery<R> + SqlParams + Send + Sync,
-        R: FromRow + Send + Sync;
+        T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+        T::Result: FromRow<Row, Error = ParsqlError> + Send;
 
-    /// Belirtilen özel dönüşüm fonksiyonunu kullanarak tek bir kaydı getirir.
-    async fn select<T, R, F>(&self, entity: T, to_model: F) -> Result<R, Error>
+    /// Updates records with `RETURNING` and decodes an optional returned row (`Ok(None)` if zero
+    /// rows matched).
+    async fn update_returning_opt<'p, T>(&self, entity: &'p T) -> ParsqlResult<Option<T::Result>>
     where
-        T: SqlQuery<T> + SqlParams + Send + Sync,
-        F: FnOnce(&Row) -> Result<R, Error> + Send + Sync;
+        T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+        T::Result: FromRow<Row, Error = ParsqlError> + Send;
 
-    /// Belirtilen özel dönüşüm fonksiyonunu kullanarak tüm kayıtları getirir.
-    async fn select_all<T, R, F>(&self, entity: T, to_model: F) -> Result<Vec<R>, Error>
+    /// Updates records and returns [`ParsqlError::Conflict`] when zero rows matched (optimistic lock).
+    async fn update_optimistic<'p, T>(&self, entity: &'p T) -> ParsqlResult<()>
     where
-        T: SqlQuery<T> + SqlParams + Send + Sync,
-        F: Fn(&Row) -> R + Send + Sync;
-}
+        T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync;
 
-/// TransactionOps trait, Transaction için CRUD işlemlerini extension method olarak sağlar
-/// Bu şekilde, herhangi bir Transaction nesnesi üzerinde doğrudan CRUD işlemleri yapılabilir
-#[async_trait]
-pub trait TransactionOps {
-    /// Insert method, yeni bir kayıt eklemek için kullanılır
-    async fn tx_insert<T, P>(&self, entity: T) -> Result<P, Error>
+    /// Deletes records and returns the number of affected rows.
+    async fn delete<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
     where
-        T: SqlCommand + SqlParams + Debug + Send + 'static,
-        P: for<'a> tokio_postgres::types::FromSql<'a> + Send + Sync;
+        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync;
 
-    /// Update method, mevcut bir kaydı güncellemek için kullanılır
-    async fn tx_update<T>(&self, entity: T) -> Result<bool, Error>
+    /// Executes any static SQL command (`sql_exec!`, `INSERT`, `UPDATE`, `DELETE`) and returns
+    /// the number of affected rows.
+    async fn exec<'p, T>(&self, command: &'p T) -> ParsqlResult<u64>
     where
-        T: SqlCommand + UpdateParams + SqlParams + Debug + Send + 'static;
+        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync;
 
-    /// Delete method, bir kaydı silmek için kullanılır
-    async fn tx_delete<T>(&self, entity: T) -> Result<u64, Error>
+    /// Fetches a single record, returning [`ParsqlError::NotFound`] if none matched.
+    async fn fetch<'p, P>(&self, params: &'p P) -> ParsqlResult<P::Result>
     where
-        T: SqlCommand + SqlParams + Debug + Send + 'static;
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        P::Result: FromRow<Row, Error = ParsqlError> + Send;
 
-    /// Fetch method, tek bir kayıt getirmek için kullanılır
-    async fn tx_fetch<P, R>(&self, params: &P) -> Result<R, Error>
+    /// Fetches an optional single record (`Ok(None)` if no row matched).
+    async fn fetch_optional<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
     where
-        P: SqlQuery<R> + SqlParams + Debug + Send + Sync + Clone + 'static,
-        R: FromRow + Debug + Send + Sync + Clone + 'static;
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        P::Result: FromRow<Row, Error = ParsqlError> + Send;
 
-    /// Fetch All method, birden fazla kayıt getirmek için kullanılır
-    async fn tx_fetch_all<P, R>(&self, params: &P) -> Result<Vec<R>, Error>
+    /// Alias for [`CrudOps::fetch_optional`], matching [`CrudOps::fetch_scalar_opt`].
+    async fn fetch_one_opt<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
     where
-        P: SqlQuery<R> + SqlParams + Debug + Send + Sync + Clone + 'static,
-        R: FromRow + Debug + Send + Sync + Clone + 'static;
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        P::Result: FromRow<Row, Error = ParsqlError> + Send;
 
-    /// Select method, özel dönüşüm fonksiyonu ile tek bir kayıt getirmek için kullanılır
-    async fn tx_select<T, F, R>(&self, entity: T, to_model: F) -> Result<R, Error>
+    /// Fetches all matching records.
+    async fn fetch_all<'p, P>(&self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
     where
-        T: SqlQuery<T> + SqlParams + Debug + Send + 'static,
-        F: Fn(&Row) -> Result<R, Error> + Send + Sync + 'static,
-        R: Send + 'static;
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        P::Result: FromRow<Row, Error = ParsqlError> + Send;
 
-    /// Select All method, özel dönüşüm fonksiyonu ile birden fazla kayıt getirmek için kullanılır
-    async fn tx_select_all<T, F, R>(&self, entity: T, to_model: F) -> Result<Vec<R>, Error>
+    /// Executes a static query and decodes the first column of the first row as `P::Result`.
+    async fn fetch_scalar<'p, P>(&self, params: &'p P) -> ParsqlResult<P::Result>
     where
-        T: SqlQuery<T> + SqlParams + Debug + Send + 'static,
-        F: Fn(&Row) -> R + Send + Sync + 'static,
-        R: Send + 'static;
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        P::Result: for<'a> FromSql<'a> + Send;
 
-    // Deprecated methods for backward compatibility
-    #[deprecated(
-        since = "0.2.0",
-        note = "Renamed to `tx_insert`. Please use `tx_insert` function instead."
-    )]
-    async fn insert<T>(&self, entity: T) -> Result<u64, Error>
+    /// Executes a static query and decodes an optional scalar (`Ok(None)` if no row matched).
+    async fn fetch_scalar_opt<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
     where
-        T: SqlCommand + SqlParams + Debug + Send + 'static;
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        P::Result: for<'a> FromSql<'a> + Send;
 
-    #[deprecated(
-        since = "0.2.0",
-        note = "Renamed to `tx_update`. Please use `tx_update` function instead."
-    )]
-    async fn update<T>(&self, entity: T) -> Result<u64, Error>
+    /// Executes a static query and returns `true` if at least one row matched.
+    async fn fetch_exists<'p, P>(&self, params: &'p P) -> ParsqlResult<bool>
     where
-        T: SqlCommand + UpdateParams + SqlParams + Debug + Send + 'static;
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync;
 
-    #[deprecated(
-        since = "0.2.0",
-        note = "Renamed to `tx_delete`. Please use `tx_delete` function instead."
-    )]
-    async fn delete<T>(&self, entity: T) -> Result<u64, Error>
+    /// Executes a runtime dynamic [`DynamicQuery`] (`#[derive(Filterable)]`).
+    async fn filter<'p, Q>(&self, query: &'p Q) -> ParsqlResult<Vec<Q::Result>>
     where
-        T: SqlCommand + SqlParams + Debug + Send + 'static;
+        Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
+        Q::Result: FromRow<Row, Error = ParsqlError> + Send;
 
-    #[deprecated(
-        since = "0.2.0",
-        note = "Renamed to `tx_fetch`. Please use `tx_fetch` function instead."
-    )]
-    async fn get<T>(&self, params: &T) -> Result<T, Error>
+    /// Executes a `SELECT COUNT(*)` query derived from [`DynamicQuery`] (ignoring sort/pagination).
+    async fn count<'p, Q>(&self, query: &'p Q) -> ParsqlResult<i64>
     where
-        T: SqlQuery<T> + FromRow + SqlParams + Debug + Send + Sync + Clone + 'static;
+        Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync;
 
-    #[deprecated(
-        since = "0.2.0",
-        note = "Renamed to `tx_fetch_all`. Please use `tx_fetch_all` function instead."
-    )]
-    async fn get_all<T>(&self, params: &T) -> Result<Vec<T>, Error>
+    /// Executes a `SELECT 1 ... LIMIT 1` existence check derived from [`DynamicQuery`].
+    async fn exists<'p, Q>(&self, query: &'p Q) -> ParsqlResult<bool>
     where
-        T: SqlQuery<T> + FromRow + SqlParams + Debug + Send + Sync + Clone + 'static;
+        Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync;
 
-    #[deprecated(
-        since = "0.2.0",
-        note = "Renamed to `tx_select`. Please use `tx_select` function instead."
-    )]
-    async fn select<T, R, F>(&self, entity: T, to_model: F) -> Result<R, Error>
+    /// Executes a static query and maps a single row with `to_model`.
+    async fn select<'p, P, F, R>(&self, params: &'p P, to_model: F) -> ParsqlResult<R>
     where
-        T: SqlQuery<T> + SqlParams + Debug + Send + 'static,
-        F: for<'a> Fn(&'a Row) -> Result<R, Error> + Send + Sync + 'static,
-        R: Send + 'static;
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        F: FnMut(&Row) -> ParsqlResult<R> + Send,
+        R: Send;
 
-    #[deprecated(
-        since = "0.2.0",
-        note = "Renamed to `tx_select_all`. Please use `tx_select_all` function instead."
-    )]
-    async fn select_all<T, R, F>(&self, entity: T, to_model: F) -> Result<Vec<R>, Error>
+    /// Executes a static query and maps all rows with `to_model`.
+    async fn select_all<'p, P, F, R>(&self, params: &'p P, to_model: F) -> ParsqlResult<Vec<R>>
     where
-        T: SqlQuery<T> + SqlParams + Debug + Send + 'static,
-        F: Fn(&Row) -> R + Send + Sync + 'static,
-        R: Send + 'static;
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        F: FnMut(&Row) -> ParsqlResult<R> + Send,
+        R: Send;
 }

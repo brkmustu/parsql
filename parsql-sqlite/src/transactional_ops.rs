@@ -1,791 +1,385 @@
-//! Transaction operations for SQLite
-//!
-//! This module provides functions for performing CRUD operations within a transaction.
+//! Transaction operations for SQLite.
 
-use crate::traits::{CrudOps, FromRow, SqlCommand, SqlParams, SqlQuery, UpdateParams};
-use rusqlite::{types::FromSql, Connection, Error, Row, ToSql, Transaction};
+// `'p` is required in `where T: SqlParams<dyn ToSql + 'p>` so borrowed `<'a>` entities compile.
+#![allow(clippy::needless_lifetimes)]
 
-/// CrudOps trait implementasyonu Transaction<'_> için.
-impl<'a> CrudOps for Transaction<'a> {
-    /// Inserts a record into the database and returns the number of rows affected.
-    /// This function is an extension to the Transaction struct and is available when the CrudOps trait is in scope.
-    ///
-    /// # Arguments
-    /// * `entity` - A struct that implements Insertable and SqlParams traits
-    ///
-    /// # Returns
-    /// * `Result<usize, Error>` - Number of affected rows or an error
-    ///
-    /// # Example
-    /// ```rust,no_run
-    /// use rusqlite::{Connection, Result};
-    /// use parsql::sqlite::CrudOps;
-    /// use parsql::sqlite::transactional;
-    /// use parsql::macros::{Insertable, SqlParams};
-    ///
-    /// #[derive(Insertable, SqlParams)]
-    /// #[table("users")]
-    /// struct InsertUser {
-    ///     name: String,
-    ///     email: String,
-    /// }
-    ///
-    /// fn main() -> Result<()> {
-    ///     let conn = Connection::open("test.db")?;
-    ///     let tx = transactional::begin(&conn)?;
-    ///     
-    ///     let user = InsertUser {
-    ///         name: "John".to_string(),
-    ///         email: "john@example.com".to_string(),
-    ///     };
-    ///     
-    ///     let rows_affected = tx.insert(user)?;
-    ///     
-    ///     tx.commit()?;
-    ///     Ok(())
-    /// }
-    /// ```
-    fn insert<T: SqlCommand + SqlParams, P: FromSql + Send + Sync>(
-        &self,
-        entity: T,
-    ) -> Result<P, Error> {
-        let sql = T::query();
-        let params_vec = entity.params();
-        let param_refs: Vec<&dyn ToSql> = params_vec.iter().map(|p| *p as &dyn ToSql).collect();
-        let mut stmt = self.prepare(&sql)?;
-        let mut rows = stmt.query(param_refs.as_slice())?;
-        if let Some(row) = rows.next()? {
-            row.get(0)
-        } else {
-            Err(Error::QueryReturnedNoRows)
-        }
-    }
+use parsql_core::dialect::Sqlite;
+use parsql_core::error::{ParsqlError, ParsqlResult};
+use parsql_core::traits::{
+    DynamicQuery, FromRow, SqlCommand, SqlInsert, SqlParams, SqlQuery, UpdateParams,
+};
+use rusqlite::{types::FromSql, Connection, Row, ToSql, Transaction};
 
-    /// Updates a record in the database and returns the number of rows affected.
-    /// This function is an extension to the Transaction struct and is available when the CrudOps trait is in scope.
-    ///
-    /// # Arguments
-    /// * `entity` - A struct that implements Updateable and UpdateParams traits
-    ///
-    /// # Returns
-    /// * `Result<usize, Error>` - Number of affected rows or an error
-    ///
-    /// # Example
-    /// ```rust,no_run
-    /// use rusqlite::{Connection, Result};
-    /// use parsql::sqlite::CrudOps;
-    /// use parsql::sqlite::transactional;
-    /// use parsql::macros::{Updateable, UpdateParams};
-    ///
-    /// #[derive(Updateable, UpdateParams)]
-    /// #[table("users")]
-    /// #[update("name, email")]
-    /// #[where_clause("id = ?")]
-    /// struct UpdateUser {
-    ///     id: i64,
-    ///     name: String,
-    ///     email: String,
-    /// }
-    ///
-    /// fn main() -> Result<()> {
-    ///     let conn = Connection::open("test.db")?;
-    ///     let tx = transactional::begin(&conn)?;
-    ///     
-    ///     let user = UpdateUser {
-    ///         id: 1,
-    ///         name: "John Doe".to_string(),
-    ///         email: "john.doe@example.com".to_string(),
-    ///     };
-    ///     
-    ///     let rows_affected = tx.update(user)?;
-    ///     
-    ///     tx.commit()?;
-    ///     Ok(())
-    /// }
-    /// ```
-    fn update<T: SqlCommand + UpdateParams>(&self, entity: T) -> Result<usize, Error> {
-        let sql = T::query();
-        let params_vec = entity.params();
-        let param_refs: Vec<&dyn ToSql> = params_vec.iter().map(|p| *p as &dyn ToSql).collect();
-        self.execute(&sql, param_refs.as_slice())
-    }
+use crate::crud_ops::{
+    count, delete, exec, exists, fetch, fetch_all, fetch_exists, fetch_one_opt, fetch_optional,
+    fetch_scalar, fetch_scalar_opt, filter, insert, insert_many, insert_returning, map_sqlite_err,
+    select, select_all, update, update_returning, update_returning_opt,
+};
+use crate::traits::CrudOps;
 
-    /// Deletes a record from the database and returns the number of rows affected.
-    /// This function is an extension to the Transaction struct and is available when the CrudOps trait is in scope.
-    ///
-    /// # Arguments
-    /// * `entity` - A struct that implements Deletable and SqlParams traits
-    ///
-    /// # Returns
-    /// * `Result<usize, Error>` - Number of affected rows or an error
-    ///
-    /// # Example
-    /// ```rust,no_run
-    /// use rusqlite::{Connection, Result};
-    /// use parsql::sqlite::CrudOps;
-    /// use parsql::sqlite::transactional;
-    /// use parsql::macros::{Deletable, SqlParams};
-    ///
-    /// #[derive(Deletable, SqlParams)]
-    /// #[table("users")]
-    /// #[where_clause("id = ?")]
-    /// struct DeleteUser {
-    ///     id: i64,
-    /// }
-    ///
-    /// fn main() -> Result<()> {
-    ///     let conn = Connection::open("test.db")?;
-    ///     let tx = transactional::begin(&conn)?;
-    ///     
-    ///     let user = DeleteUser { id: 1 };
-    ///     
-    ///     let rows_affected = tx.delete(user)?;
-    ///     
-    ///     tx.commit()?;
-    ///     Ok(())
-    /// }
-    /// ```
-    fn delete<T: SqlCommand + SqlParams>(&self, entity: T) -> Result<usize, Error> {
-        let sql = T::query();
-        let params_vec = entity.params();
-        let param_refs: Vec<&dyn ToSql> = params_vec.iter().map(|p| *p as &dyn ToSql).collect();
-        self.execute(&sql, param_refs.as_slice())
-    }
-
-    /// Retrieves a single record from the database and converts it to a struct.
-    /// This function is an extension to the Transaction struct and is available when the CrudOps trait is in scope.
-    ///
-    /// # Arguments
-    /// * `entity` - A struct that implements Queryable, SqlParams, and FromRow traits
-    ///
-    /// # Returns
-    /// * `Result<T, Error>` - The retrieved record as a struct or an error
-    ///
-    /// # Example
-    /// ```rust,no_run
-    /// use rusqlite::{Connection, Result};
-    /// use parsql::sqlite::CrudOps;
-    /// use parsql::sqlite::transactional;
-    /// use parsql::macros::{Queryable, SqlParams, FromRow};
-    ///
-    /// #[derive(Queryable, SqlParams, FromRow)]
-    /// #[table("users")]
-    /// #[where_clause("id = ?")]
-    /// struct GetUser {
-    ///     id: i64,
-    ///     name: String,
-    ///     email: String,
-    /// }
-    ///
-    /// fn main() -> Result<()> {
-    ///     let conn = Connection::open("test.db")?;
-    ///     let tx = transactional::begin(&conn)?;
-    ///     
-    ///     let param = GetUser {
-    ///         id: 1,
-    ///         name: String::new(),
-    ///         email: String::new(),
-    ///     };
-    ///     
-    ///     let user = tx.fetch(&param)?;
-    ///     
-    ///     tx.commit()?;
-    ///     println!("Found user: {} - {}", user.name, user.email);
-    ///     Ok(())
-    /// }
-    /// ```
-    fn fetch<P, R>(&self, params: &P) -> Result<R, Error>
+impl CrudOps for Transaction<'_> {
+    fn insert<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
     where
-        P: SqlQuery<R> + SqlParams,
-        R: FromRow,
+        T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
     {
-        let sql = P::query();
-        let params_vec = params.params();
-        let param_refs: Vec<&dyn ToSql> = params_vec.iter().map(|p| *p as &dyn ToSql).collect();
-        let mut stmt = self.prepare(&sql)?;
-        let mut rows = stmt.query(param_refs.as_slice())?;
-        if let Some(row) = rows.next()? {
-            let result = R::from_row(row)?;
-            Ok(result)
-        } else {
-            Err(Error::QueryReturnedNoRows)
-        }
+        insert(self, entity)
     }
 
-    /// Retrieves multiple records from the database and converts them to a vector of structs.
-    /// This function is an extension to the Transaction struct and is available when the CrudOps trait is in scope.
-    ///
-    /// # Arguments
-    /// * `entity` - A struct that implements Queryable, SqlParams, and FromRow traits
-    ///
-    /// # Returns
-    /// * `Result<Vec<T>, Error>` - A vector of retrieved records as structs or an error
-    ///
-    /// # Example
-    /// ```rust,no_run
-    /// use rusqlite::{Connection, Result};
-    /// use parsql::sqlite::CrudOps;
-    /// use parsql::sqlite::transactional;
-    /// use parsql::macros::{Queryable, SqlParams, FromRow};
-    ///
-    /// #[derive(Queryable, SqlParams, FromRow)]
-    /// #[table("users")]
-    /// #[where_clause("email LIKE ?")]
-    /// struct GetUsers {
-    ///     id: i64,
-    ///     name: String,
-    ///     email: String,
-    /// }
-    ///
-    /// fn main() -> Result<()> {
-    ///     let conn = Connection::open("test.db")?;
-    ///     let tx = transactional::begin(&conn)?;
-    ///     
-    ///     let param = GetUsers {
-    ///         id: 0,
-    ///         name: String::new(),
-    ///         email: "%@example.com".to_string(),
-    ///     };
-    ///     
-    ///     let users = tx.fetch_all(&param)?;
-    ///     
-    ///     tx.commit()?;
-    ///     println!("Found {} users", users.len());
-    ///     Ok(())
-    /// }
-    /// ```
-    fn fetch_all<P, R>(&self, params: &P) -> Result<Vec<R>, Error>
+    fn insert_returning<'p, T, P>(&self, entity: &'p T) -> ParsqlResult<P>
     where
-        P: SqlQuery<R> + SqlParams,
-        R: FromRow,
+        T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P: FromSql + Send + Sync,
     {
-        let sql = P::query();
-        let params_vec = params.params();
-        let param_refs: Vec<&dyn ToSql> = params_vec.iter().map(|p| *p as &dyn ToSql).collect();
-        let mut stmt = self.prepare(&sql)?;
-        let rows = stmt.query_map(param_refs.as_slice(), |row| R::from_row(row))?;
-        let mut results = Vec::new();
-        for row_result in rows {
-            results.push(row_result?);
-        }
-        Ok(results)
+        insert_returning(self, entity)
     }
 
-    /// Executes a custom SELECT query and transforms the result using a provided function.
-    /// This function is an extension to the Transaction struct and is available when the CrudOps trait is in scope.
-    ///
-    /// # Arguments
-    /// * `entity` - Data object containing query parameters
-    /// * `to_model` - Function to transform a row into a value
-    ///
-    /// # Returns
-    /// * `Result<R, Error>` - The transformed value or an error
-    ///
-    /// # Example
-    /// ```rust,no_run
-    /// use rusqlite::{Connection, Result};
-    /// use parsql::sqlite::CrudOps;
-    /// use parsql::sqlite::transactional;
-    /// use parsql::macros::{Queryable, SqlParams};
-    ///
-    /// #[derive(Queryable, SqlParams)]
-    /// #[table("users")]
-    /// #[where_clause("email LIKE ?")]
-    /// struct CountUsers {
-    ///     email: String,
-    /// }
-    ///
-    /// fn main() -> Result<()> {
-    ///     let conn = Connection::open("test.db")?;
-    ///     let tx = transactional::begin(&conn)?;
-    ///     
-    ///     let param = CountUsers {
-    ///         email: "%example.com".to_string(),
-    ///     };
-    ///     
-    ///     let count: i64 = tx.select(&param, |row| row.get(0))?;
-    ///     
-    ///     tx.commit()?;
-    ///     println!("Number of users: {}", count);
-    ///     Ok(())
-    /// }
-    /// ```
-    fn select<T: SqlQuery<T> + SqlParams, F, R>(&self, entity: &T, to_model: F) -> Result<R, Error>
+    fn insert_many<'p, T>(&self, entities: &'p [T]) -> ParsqlResult<u64>
     where
-        F: Fn(&rusqlite::Row) -> Result<R, Error>,
+        T: SqlInsert<Sqlite> + SqlParams<dyn ToSql + 'p>,
     {
-        let sql = T::query();
-        let params_vec = entity.params();
-        let param_refs: Vec<&dyn ToSql> = params_vec.iter().map(|p| *p as &dyn ToSql).collect();
-        let mut stmt = self.prepare(&sql)?;
-        stmt.query_row(param_refs.as_slice(), to_model)
+        insert_many(self, entities)
     }
 
-    /// Executes a custom SELECT query and transforms all results using a provided function.
-    /// This function is an extension to the Transaction struct and is available when the CrudOps trait is in scope.
-    ///
-    /// # Arguments
-    /// * `entity` - Data object containing query parameters
-    /// * `to_model` - Function to transform rows into values
-    ///
-    /// # Returns
-    /// * `Result<Vec<R>, Error>` - A vector of transformed values or an error
-    ///
-    /// # Example
-    /// ```rust,no_run
-    /// use rusqlite::{Connection, Result};
-    /// use parsql::sqlite::CrudOps;
-    /// use parsql::sqlite::transactional;
-    /// use parsql::macros::{Queryable, SqlParams};
-    ///
-    /// #[derive(Queryable, SqlParams)]
-    /// #[table("users")]
-    /// #[where_clause("email LIKE ?")]
-    /// struct GetUserNames {
-    ///     email: String,
-    /// }
-    ///
-    /// fn main() -> Result<()> {
-    ///     let conn = Connection::open("test.db")?;
-    ///     let tx = transactional::begin(&conn)?;
-    ///     
-    ///     let param = GetUserNames {
-    ///         email: "%example.com".to_string(),
-    ///     };
-    ///     
-    ///     let names: Vec<String> = tx.select_all(&param, |row| row.get(0))?;
-    ///     
-    ///     tx.commit()?;
-    ///     for name in names {
-    ///         println!("User name: {}", name);
-    ///     }
-    ///     Ok(())
-    /// }
-    /// ```
-    fn select_all<T: SqlQuery<T> + SqlParams, F, R>(
-        &self,
-        entity: &T,
-        to_model: F,
-    ) -> Result<Vec<R>, Error>
+    fn update<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
     where
-        F: Fn(&rusqlite::Row) -> Result<R, Error>,
+        T: SqlCommand<Sqlite> + UpdateParams<dyn ToSql + 'p>,
     {
-        let sql = T::query();
-        let params_vec = entity.params();
-        let param_refs: Vec<&dyn ToSql> = params_vec.iter().map(|p| *p as &dyn ToSql).collect();
-        let mut stmt = self.prepare(&sql)?;
-        let rows = stmt.query_map(param_refs.as_slice(), to_model)?;
-        let mut results = Vec::new();
-        for row in rows {
-            results.push(row?);
-        }
-        Ok(results)
+        update(self, entity)
+    }
+
+    fn update_returning<'p, T>(&self, entity: &'p T) -> ParsqlResult<T::Result>
+    where
+        T: SqlQuery<Sqlite> + UpdateParams<dyn ToSql + 'p>,
+        T::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+    {
+        update_returning(self, entity)
+    }
+
+    fn update_returning_opt<'p, T>(&self, entity: &'p T) -> ParsqlResult<Option<T::Result>>
+    where
+        T: SqlQuery<Sqlite> + UpdateParams<dyn ToSql + 'p>,
+        T::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+    {
+        update_returning_opt(self, entity)
+    }
+
+    fn delete<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
+    where
+        T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    {
+        delete(self, entity)
+    }
+
+    fn exec<'p, T>(&self, command: &'p T) -> ParsqlResult<u64>
+    where
+        T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    {
+        exec(self, command)
+    }
+
+    fn fetch<'p, P>(&self, params: &'p P) -> ParsqlResult<P::Result>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+    {
+        fetch(self, params)
+    }
+
+    fn fetch_optional<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+    {
+        fetch_optional(self, params)
+    }
+
+    fn fetch_one_opt<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+    {
+        fetch_one_opt(self, params)
+    }
+
+    fn fetch_all<'p, P>(&self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+    {
+        fetch_all(self, params)
+    }
+
+    fn fetch_scalar<'p, P>(&self, params: &'p P) -> ParsqlResult<P::Result>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: FromSql,
+    {
+        fetch_scalar(self, params)
+    }
+
+    fn fetch_scalar_opt<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: FromSql,
+    {
+        fetch_scalar_opt(self, params)
+    }
+
+    fn fetch_exists<'p, P>(&self, params: &'p P) -> ParsqlResult<bool>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    {
+        fetch_exists(self, params)
+    }
+
+    fn filter<'p, Q>(&self, query: &'p Q) -> ParsqlResult<Vec<Q::Result>>
+    where
+        Q: DynamicQuery<Sqlite, dyn ToSql + 'p>,
+        Q::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+    {
+        filter(self, query)
+    }
+
+    fn count<'p, Q>(&self, query: &'p Q) -> ParsqlResult<i64>
+    where
+        Q: DynamicQuery<Sqlite, dyn ToSql + 'p>,
+    {
+        count(self, query)
+    }
+
+    fn exists<'p, Q>(&self, query: &'p Q) -> ParsqlResult<bool>
+    where
+        Q: DynamicQuery<Sqlite, dyn ToSql + 'p>,
+    {
+        exists(self, query)
+    }
+
+    fn select<'p, P, F, R>(&self, params: &'p P, to_model: F) -> ParsqlResult<R>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        F: FnMut(&Row<'_>) -> ParsqlResult<R>,
+    {
+        select(self, params, to_model)
+    }
+
+    fn select_all<'p, P, F, R>(&self, params: &'p P, to_model: F) -> ParsqlResult<Vec<R>>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        F: FnMut(&Row<'_>) -> ParsqlResult<R>,
+    {
+        select_all(self, params, to_model)
     }
 }
 
-/// Begins a new transaction.
-///
-/// # Arguments
-/// * `conn` - SQLite connection
-///
-/// # Returns
-/// * `Result<Transaction<'_>, Error>` - Transaction or an error
-///
-/// # Example
-/// ```rust,no_run
-/// use rusqlite::{Connection, Result};
-/// use parsql::sqlite::transactional;
-///
-/// fn main() -> Result<()> {
-///     let conn = Connection::open("test.db")?;
-///     let tx = transactional::begin(&conn)?;
-///     // Perform operations within the transaction
-///     tx.commit()?;
-///     Ok(())
-/// }
-/// ```
-pub fn begin(conn: &Connection) -> Result<Transaction<'_>, Error> {
-    conn.unchecked_transaction()
+/// Begins a new SQLite transaction.
+pub fn begin(conn: &mut Connection) -> ParsqlResult<Transaction<'_>> {
+    conn.transaction().map_err(map_sqlite_err)
 }
 
-/// Inserts a record into the database within a transaction.
-///
-/// # Arguments
-/// * `tx` - Transaction
-/// * `entity` - A struct that implements Insertable and SqlParams traits
-///
-/// # Returns
-/// * `Result<(Transaction<'_>, usize), Error>` - Transaction and number of affected rows or an error
-///
-/// # Example
-/// ```rust,no_run
-/// use rusqlite::{Connection, Result};
-/// use parsql::sqlite::transactional;
-/// use parsql::macros::{Insertable, SqlParams};
-///
-/// #[derive(Insertable, SqlParams)]
-/// #[table("users")]
-/// struct InsertUser {
-///     name: String,
-///     email: String,
-/// }
-///
-/// fn main() -> Result<()> {
-///     let conn = Connection::open("test.db")?;
-///     let tx = transactional::begin(&conn)?;
-///     
-///     let user = InsertUser {
-///         name: "John".to_string(),
-///         email: "john@example.com".to_string(),
-///     };
-///     
-///     let (tx, rows_affected) = transactional::tx_insert(tx, user)?;
-///     
-///     tx.commit()?;
-///     Ok(())
-/// }
-/// ```
-pub fn tx_insert<'a, T: SqlCommand + SqlParams, P: FromSql + Send + Sync>(
-    tx: &mut Transaction<'a>,
-    entity: T,
-) -> Result<P, Error> {
-    tx.insert(entity)
-}
-
-/// Updates a record in the database within a transaction.
-///
-/// # Arguments
-/// * `tx` - Transaction
-/// * `entity` - A struct that implements Updateable and UpdateParams traits
-///
-/// # Returns
-/// * `Result<(Transaction<'_>, usize), Error>` - Transaction and number of affected rows or an error
-///
-/// # Example
-/// ```rust,no_run
-/// use rusqlite::{Connection, Result};
-/// use parsql::sqlite::transactional;
-/// use parsql::macros::{Updateable, UpdateParams};
-///
-/// #[derive(Updateable, UpdateParams)]
-/// #[table("users")]
-/// #[update("name, email")]
-/// #[where_clause("id = ?")]
-/// struct UpdateUser {
-///     id: i64,
-///     name: String,
-///     email: String,
-/// }
-///
-/// fn main() -> Result<()> {
-///     let conn = Connection::open("test.db")?;
-///     let tx = transactional::begin(&conn)?;
-///     
-///     let user = UpdateUser {
-///         id: 1,
-///         name: "John Doe".to_string(),
-///         email: "john.doe@example.com".to_string(),
-///     };
-///     
-///     let (tx, rows_affected) = transactional::tx_update(tx, user)?;
-///     
-///     tx.commit()?;
-///     Ok(())
-/// }
-/// ```
-pub fn tx_update<'a, T: SqlCommand + UpdateParams>(
-    tx: Transaction<'a>,
-    entity: T,
-) -> Result<(Transaction<'a>, usize), Error> {
-    let result = tx.update(entity)?;
-    Ok((tx, result))
-}
-
-/// Deletes a record from the database within a transaction.
-///
-/// # Arguments
-/// * `tx` - Transaction
-/// * `entity` - A struct that implements Deletable and SqlParams traits
-///
-/// # Returns
-/// * `Result<(Transaction<'_>, usize), Error>` - Transaction and number of affected rows or an error
-///
-/// # Example
-/// ```rust,no_run
-/// use rusqlite::{Connection, Result};
-/// use parsql::sqlite::transactional;
-/// use parsql::macros::{Deletable, SqlParams};
-///
-/// #[derive(Deletable, SqlParams)]
-/// #[table("users")]
-/// #[where_clause("id = ?")]
-/// struct DeleteUser {
-///     id: i64,
-/// }
-///
-/// fn main() -> Result<()> {
-///     let conn = Connection::open("test.db")?;
-///     let tx = transactional::begin(&conn)?;
-///     
-///     let user = DeleteUser { id: 1 };
-///     
-///     let (tx, rows_affected) = transactional::tx_delete(tx, user)?;
-///     
-///     tx.commit()?;
-///     Ok(())
-/// }
-/// ```
-pub fn tx_delete<'a, T: SqlCommand + SqlParams>(
-    tx: Transaction<'a>,
-    entity: T,
-) -> Result<(Transaction<'a>, usize), Error> {
-    let result = tx.delete(entity)?;
-    Ok((tx, result))
-}
-
-/// Fetches a single record from the database within a transaction.
-///
-/// # Arguments
-/// * `tx` - Transaction
-/// * `entity` - A struct that implements Queryable, SqlParams, and FromRow traits
-///
-/// # Returns
-/// * `Result<(Transaction<'_>, T), Error>` - Transaction and the retrieved record or an error
-///
-/// # Example
-/// ```rust,no_run
-/// use rusqlite::{Connection, Result};
-/// use parsql::sqlite::transactional;
-/// use parsql::macros::{Queryable, SqlParams, FromRow};
-///
-/// #[derive(Queryable, SqlParams, FromRow)]
-/// #[table("users")]
-/// #[where_clause("id = ?")]
-/// struct GetUser {
-///     id: i64,
-///     name: String,
-///     email: String,
-/// }
-///
-/// fn main() -> Result<()> {
-///     let conn = Connection::open("test.db")?;
-///     let tx = transactional::begin(&conn)?;
-///     
-///     let param = GetUser {
-///         id: 1,
-///         name: String::new(),
-///         email: String::new(),
-///     };
-///     
-///     let (tx, user) = transactional::tx_fetch(tx, &param)?;
-///     
-///     println!("Found user: {} - {}", user.name, user.email);
-///     
-///     tx.commit()?;
-///     Ok(())
-/// }
-/// ```
-pub fn tx_fetch<'a, P, R>(tx: &mut Transaction<'a>, params: &P) -> Result<R, Error>
+/// Inserts a record within a transaction.
+pub fn tx_insert<'p, T>(tx: &Transaction<'_>, entity: &'p T) -> ParsqlResult<u64>
 where
-    P: SqlQuery<R> + SqlParams,
-    R: FromRow,
+    T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
 {
-    let sql = P::query();
-    let params_vec = params.params();
-    let param_refs: Vec<&dyn ToSql> = params_vec.iter().map(|p| *p as &dyn ToSql).collect();
-    let mut stmt = tx.prepare(&sql)?;
-    let mut rows = stmt.query(param_refs.as_slice())?;
-    if let Some(row) = rows.next()? {
-        let result = R::from_row(row)?;
-        Ok(result)
-    } else {
-        Err(Error::QueryReturnedNoRows)
-    }
+    insert(tx, entity)
 }
 
-/// Fetches multiple records from the database within a transaction.
-///
-/// # Arguments
-/// * `tx` - Transaction
-/// * `entity` - A struct that implements Queryable, SqlParams, and FromRow traits
-///
-/// # Returns
-/// * `Result<(Transaction<'_>, Vec<T>), Error>` - Transaction and a vector of retrieved records or an error
-///
-/// # Example
-/// ```rust,no_run
-/// use rusqlite::{Connection, Result};
-/// use parsql::sqlite::transactional;
-/// use parsql::macros::{Queryable, SqlParams, FromRow};
-///
-/// #[derive(Queryable, SqlParams, FromRow)]
-/// #[table("users")]
-/// #[where_clause("active = ?")]
-/// struct GetActiveUsers {
-///     id: i64,
-///     name: String,
-///     email: String,
-///     active: i32,
-/// }
-///
-/// fn main() -> Result<()> {
-///     let conn = Connection::open("test.db")?;
-///     let tx = transactional::begin(&conn)?;
-///     
-///     let param = GetActiveUsers {
-///         id: 0,
-///         name: String::new(),
-///         email: String::new(),
-///         active: 1,
-///     };
-///     
-///     let (tx, users) = transactional::tx_fetch_all(tx, &param)?;
-///     
-///     println!("Found {} active users", users.len());
-///     
-///     tx.commit()?;
-///     Ok(())
-/// }
-/// ```
-pub fn tx_fetch_all<'a, P, R>(tx: &mut Transaction<'a>, params: &P) -> Result<Vec<R>, Error>
+/// Executes any static SQL command within a transaction.
+pub fn tx_exec<'p, T>(tx: &Transaction<'_>, command: &'p T) -> ParsqlResult<u64>
 where
-    P: SqlQuery<R> + SqlParams,
-    R: FromRow,
+    T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
 {
-    let sql = P::query();
-    let params_vec = params.params();
-    let param_refs: Vec<&dyn ToSql> = params_vec.iter().map(|p| *p as &dyn ToSql).collect();
-    let mut stmt = tx.prepare(&sql)?;
-    let rows = stmt.query_map(param_refs.as_slice(), |row| R::from_row(row))?;
-    let mut results = Vec::new();
-    for row_result in rows {
-        results.push(row_result?);
-    }
-    Ok(results)
+    exec(tx, command)
 }
 
-/// Gets a single record from the database within a transaction.
-///
-/// # Deprecated
-/// This function has been renamed to `tx_fetch`. Please use `tx_fetch` instead.
-///
-/// # Arguments
-/// * `tx` - Transaction
-/// * `entity` - A struct that implements Queryable, SqlParams, and FromRow traits
-///
-/// # Returns
-/// * `Result<T, Error>` - The retrieved record or an error
-#[deprecated(
-    since = "0.3.7",
-    note = "Renamed to `tx_fetch`. Please use `tx_fetch` function instead."
-)]
-pub fn tx_get<'a, T: SqlQuery<T> + FromRow + SqlParams>(
-    tx: &mut Transaction<'a>,
-    entity: &T,
-) -> Result<T, Error> {
-    tx_fetch(tx, entity)
+/// Inserts a record within a transaction and returns the `RETURNING` column or `last_insert_rowid()`.
+pub fn tx_insert_returning<'p, T, P>(tx: &Transaction<'_>, entity: &'p T) -> ParsqlResult<P>
+where
+    T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    P: FromSql + Send + Sync,
+{
+    insert_returning(tx, entity)
 }
 
-/// Gets multiple records from the database within a transaction.
-///
-/// # Deprecated
-/// This function has been renamed to `tx_fetch_all`. Please use `tx_fetch_all` instead.
-///
-/// # Arguments
-/// * `tx` - Transaction
-/// * `entity` - A struct that implements Queryable, SqlParams, and FromRow traits
-///
-/// # Returns
-/// * `Result<Vec<T>, Error>` - A vector of retrieved records or an error
-#[deprecated(
-    since = "0.3.7",
-    note = "Renamed to `tx_fetch_all`. Please use `tx_fetch_all` function instead."
-)]
-pub fn tx_get_all<'a, T: SqlQuery<T> + FromRow + SqlParams>(
-    tx: &mut Transaction<'a>,
-    entity: &T,
-) -> Result<Vec<T>, Error> {
-    tx_fetch_all(tx, entity)
+/// Inserts multiple records within a transaction.
+pub fn tx_insert_many<'p, T>(tx: &Transaction<'_>, entities: &'p [T]) -> ParsqlResult<u64>
+where
+    T: SqlInsert<Sqlite> + SqlParams<dyn ToSql + 'p>,
+{
+    insert_many(tx, entities)
 }
 
-/// Execute a custom SELECT query within a transaction and transform the result.
-///
-/// # Arguments
-/// * `tx` - A transaction
-/// * `entity` - Data object containing query parameters
-/// * `to_model` - Function to transform a row into a value
-///
-/// # Returns
-/// * `Result<(Transaction, R)>` - The transaction and transformed value, or an error
-///
-/// # Example
-/// ```rust,no_run
-/// use rusqlite::{Connection, Result};
-/// use parsql::sqlite::transactional;
-/// use parsql::macros::{Queryable, SqlParams};
-///
-/// #[derive(Queryable, SqlParams)]
-/// #[table("users")]
-/// #[where_clause("email LIKE ?")]
-/// struct CountUsers {
-///     email: String,
-/// }
-///
-/// fn main() -> Result<()> {
-///     let conn = Connection::open("test.db")?;
-///     let tx = transactional::begin(&conn)?;
-///     
-///     let param = CountUsers {
-///         email: "%example.com".to_string(),
-///     };
-///     
-///     let (tx, count): (_, i64) = transactional::tx_select(
-///         tx,
-///         &param,
-///         |row| row.get(0)
-///     )?;
-///     
-///     println!("Number of users: {}", count);
-///     
-///     tx.commit()?;
-///     Ok(())
-/// }
-/// ```
-pub fn tx_select<'a, T: SqlQuery<T> + SqlParams, F, R>(
-    tx: &mut Transaction<'a>,
-    entity: &T,
+/// Updates records within a transaction.
+pub fn tx_update<'p, T>(tx: &Transaction<'_>, entity: &'p T) -> ParsqlResult<u64>
+where
+    T: SqlCommand<Sqlite> + UpdateParams<dyn ToSql + 'p>,
+{
+    update(tx, entity)
+}
+
+/// Updates records with `RETURNING` within a transaction, returning [`ParsqlError::NotFound`] when
+/// zero rows matched.
+pub fn tx_update_returning<'p, T>(
+    tx: &Transaction<'_>,
+    entity: &'p T,
+) -> ParsqlResult<T::Result>
+where
+    T: SqlQuery<Sqlite> + UpdateParams<dyn ToSql + 'p>,
+    T::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+{
+    update_returning(tx, entity)
+}
+
+/// Updates records with `RETURNING` within a transaction (`Ok(None)` when zero rows matched).
+pub fn tx_update_returning_opt<'p, T>(
+    tx: &Transaction<'_>,
+    entity: &'p T,
+) -> ParsqlResult<Option<T::Result>>
+where
+    T: SqlQuery<Sqlite> + UpdateParams<dyn ToSql + 'p>,
+    T::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+{
+    update_returning_opt(tx, entity)
+}
+
+/// Updates records within a transaction, returning [`ParsqlError::Conflict`] when zero rows matched.
+pub fn tx_update_optimistic<'p, T>(tx: &Transaction<'_>, entity: &'p T) -> ParsqlResult<()>
+where
+    T: SqlCommand<Sqlite> + UpdateParams<dyn ToSql + 'p>,
+{
+    let affected = tx_update(tx, entity)?;
+    ParsqlError::require_affected(
+        affected,
+        "optimistic lock conflict: row version mismatch or row not found",
+    )
+}
+
+/// Deletes records within a transaction.
+pub fn tx_delete<'p, T>(tx: &Transaction<'_>, entity: &'p T) -> ParsqlResult<u64>
+where
+    T: SqlCommand<Sqlite> + SqlParams<dyn ToSql + 'p>,
+{
+    delete(tx, entity)
+}
+
+/// Fetches a single record within a transaction.
+pub fn tx_fetch<'p, P>(tx: &Transaction<'_>, params: &'p P) -> ParsqlResult<P::Result>
+where
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+{
+    fetch(tx, params)
+}
+
+/// Fetches an optional single record within a transaction.
+pub fn tx_fetch_optional<'p, P>(
+    tx: &Transaction<'_>,
+    params: &'p P,
+) -> ParsqlResult<Option<P::Result>>
+where
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+{
+    fetch_optional(tx, params)
+}
+
+/// Alias for [`tx_fetch_optional`], matching [`tx_fetch_scalar_opt`].
+pub fn tx_fetch_one_opt<'p, P>(
+    tx: &Transaction<'_>,
+    params: &'p P,
+) -> ParsqlResult<Option<P::Result>>
+where
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+{
+    fetch_one_opt(tx, params)
+}
+
+/// Fetches all matching records within a transaction.
+pub fn tx_fetch_all<'p, P>(tx: &Transaction<'_>, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+where
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    P::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+{
+    fetch_all(tx, params)
+}
+
+/// Fetches a scalar value from the first column of the first row within a transaction.
+pub fn tx_fetch_scalar<'p, P>(tx: &Transaction<'_>, params: &'p P) -> ParsqlResult<P::Result>
+where
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    P::Result: FromSql,
+{
+    fetch_scalar(tx, params)
+}
+
+/// Fetches an optional scalar value within a transaction (`Ok(None)` if no row matched).
+pub fn tx_fetch_scalar_opt<'p, P>(
+    tx: &Transaction<'_>,
+    params: &'p P,
+) -> ParsqlResult<Option<P::Result>>
+where
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    P::Result: FromSql,
+{
+    fetch_scalar_opt(tx, params)
+}
+
+/// Returns `true` if a static query yields at least one row within a transaction.
+pub fn tx_fetch_exists<'p, P>(tx: &Transaction<'_>, params: &'p P) -> ParsqlResult<bool>
+where
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+{
+    fetch_exists(tx, params)
+}
+
+/// Executes a dynamic [`DynamicQuery`] within a transaction.
+pub fn tx_filter<'p, Q>(tx: &Transaction<'_>, query: &'p Q) -> ParsqlResult<Vec<Q::Result>>
+where
+    Q: DynamicQuery<Sqlite, dyn ToSql + 'p>,
+    Q::Result: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+{
+    filter(tx, query)
+}
+
+/// Executes a `SELECT COUNT(*)` query derived from [`DynamicQuery`] within a transaction.
+pub fn tx_count<'p, Q>(tx: &Transaction<'_>, query: &'p Q) -> ParsqlResult<i64>
+where
+    Q: DynamicQuery<Sqlite, dyn ToSql + 'p>,
+{
+    count(tx, query)
+}
+
+/// Executes a `SELECT 1 ... LIMIT 1` existence check derived from [`DynamicQuery`] within a transaction.
+pub fn tx_exists<'p, Q>(tx: &Transaction<'_>, query: &'p Q) -> ParsqlResult<bool>
+where
+    Q: DynamicQuery<Sqlite, dyn ToSql + 'p>,
+{
+    exists(tx, query)
+}
+
+/// Executes a static query and maps a single row within a transaction.
+pub fn tx_select<'p, P, F, R>(
+    tx: &Transaction<'_>,
+    params: &'p P,
     to_model: F,
-) -> Result<R, Error>
+) -> ParsqlResult<R>
 where
-    F: Fn(&rusqlite::Row) -> Result<R, Error>,
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    F: FnMut(&Row<'_>) -> ParsqlResult<R>,
 {
-    let sql = T::query();
-    let params_vec = entity.params();
-    let param_refs: Vec<&dyn ToSql> = params_vec.iter().map(|p| *p as &dyn ToSql).collect();
-    let mut stmt = tx.prepare(&sql)?;
-    stmt.query_row(param_refs.as_slice(), to_model)
+    select(tx, params, to_model)
 }
 
-/// Execute a custom SELECT query within a transaction and transform all results.
-///
-/// # Arguments
-/// * `tx`
-pub fn tx_select_all<'a, T: SqlQuery<T> + SqlParams, F, R>(
-    tx: &mut Transaction<'a>,
-    entity: &T,
+/// Executes a static query and maps all rows within a transaction.
+pub fn tx_select_all<'p, P, F, R>(
+    tx: &Transaction<'_>,
+    params: &'p P,
     to_model: F,
-) -> Result<Vec<R>, Error>
+) -> ParsqlResult<Vec<R>>
 where
-    F: Fn(&rusqlite::Row) -> Result<R, Error>,
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    F: FnMut(&Row<'_>) -> ParsqlResult<R>,
 {
-    let sql = T::query();
-    let params_vec = entity.params();
-    let param_refs: Vec<&dyn ToSql> = params_vec.iter().map(|p| *p as &dyn ToSql).collect();
-    let mut stmt = tx.prepare(&sql)?;
-    let rows = stmt.query_map(param_refs.as_slice(), to_model)?;
-    let mut results = Vec::new();
-    for row in rows {
-        results.push(row?);
-    }
-    Ok(results)
+    select_all(tx, params, to_model)
 }

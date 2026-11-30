@@ -1,78 +1,106 @@
 [workspace]
 resolver = "2"
-members = [ 
+members = [
     "examples/deadpool-postgres-example",
     "examples/postgres-example",
+    "examples/scramdb-example",
     "examples/sqlite-example",
     "examples/tokio-postgres-example",
     "parsql-cli",
+    "parsql-core",
     "parsql-deadpool-postgres",
-    "parsql-macros", "parsql-migrations",
+    "parsql-macros",
+    "parsql-mcp",
+    "parsql-migrations",
     "parsql-postgres",
+    "parsql-scramdb",
     "parsql-sqlite",
     "parsql-tokio-postgres",
 ]
 
 [workspace.package]
 authors = ["Mehmet Burak Muştu"]
-description = "Deneyimsel bir sql yardımcı küfesidir."
-edition = "2021"
+description = "Lightweight, zero-overhead SQL micro-CRUD, TUI migration manager, and MCP toolkit for Rust."
+edition = "2024"
 categories = ["database", "asynchronous"]
-keywords = ["database", "async", "postgres", "sqlite"]
-repository = "https://github.com/yazdostum-nettr/parsql"
-version = "0.5.0"
+keywords = ["database", "async", "postgres", "sqlite", "scramdb"]
+repository = "https://github.com/yazdostum-tr/parsql"
+version = "0.6.0"
 license = "MIT OR Apache-2.0"
 
 [package]
 name = "parsql"
-version = "0.5.0"
-description = "Deneyimsel bir sql yardımcı küfesidir. UYARI: bu bir ORM aracı değildir. Amaç sql yazımı ve kullanımında basit cümlecikler için kolaylık sağlamaktır."
+version.workspace = true
+description = "Lightweight, zero-overhead SQL micro-CRUD, TUI migration manager, and MCP toolkit for Rust."
 license.workspace = true
 edition.workspace = true
 authors.workspace = true
 repository.workspace = true
+categories.workspace = true
+keywords.workspace = true
 
 [features]
 default = []
-sqlite = ["dep:parsql-sqlite", "parsql-macros/sqlite", "dep:rusqlite"]
-postgres = [
-    "dep:parsql-postgres",
-    "parsql-macros/postgres",
-    "dep:postgres",
-]
-tokio-postgres = [
-    "dep:parsql-tokio-postgres",
-    "parsql-macros/tokio-postgres",
-    "dep:tokio-postgres",
-]
-deadpool-postgres = [
-    "dep:parsql-deadpool-postgres",
-    "parsql-macros/deadpool-postgres",
-    "dep:tokio-postgres",
-]
+sqlite = ["dep:parsql-sqlite"]
+sqlite-async = ["sqlite", "parsql-sqlite/tokio"]
+postgres = ["dep:parsql-postgres", "dep:tokio-postgres"]
+tokio-postgres = ["dep:parsql-tokio-postgres", "dep:tokio-postgres"]
+deadpool-postgres = ["dep:parsql-deadpool-postgres", "dep:tokio-postgres"]
+scramdb = ["dep:parsql-scramdb", "dep:tokio-postgres"]
+scramdb-pool = ["scramdb", "parsql-scramdb/pool"]
+migrations = ["dep:parsql-migrations"]
+migrations-sqlite = ["migrations", "parsql-migrations/sqlite"]
+migrations-sqlite-async = ["migrations-sqlite", "sqlite-async", "parsql-migrations/sqlite-pool"]
+migrations-postgres = ["migrations", "parsql-migrations/postgres"]
+migrations-async = ["migrations", "parsql-migrations/tokio-postgres"]
+migrations-pool = ["migrations-async", "parsql-migrations/deadpool-postgres"]
+migrations-tls = ["migrations", "parsql-migrations/tls"]
+uuid = ["tokio-postgres?/with-uuid-1"]
+chrono = ["tokio-postgres?/with-chrono-0_4"]
+json = ["tokio-postgres?/with-serde_json-1"]
+tracing = ["parsql-core/tracing"]
+schema-check = ["parsql-macros/schema-check"]
+schema-check-live = ["parsql-macros/schema-check-live"]
 
 [workspace.dependencies]
-parsql-macros = { path = "parsql-macros", version = "0.5.0" }
-parsql-migrations = { path = "parsql-migrations", version = "0.5.0" }
-parsql-sqlite = { path = "parsql-sqlite", version = "0.5.0" }
-parsql-postgres = { path = "parsql-postgres", version = "0.5.0" }
-parsql-tokio-postgres = { path = "parsql-tokio-postgres", version = "0.5.0" }
-parsql-deadpool-postgres = { path = "parsql-deadpool-postgres", version = "0.5.0" }
+parsql-core = { path = "parsql-core", version = "0.6.0" }
+parsql-macros = { path = "parsql-macros", version = "0.6.0" }
+parsql-migrations = { path = "parsql-migrations", version = "0.6.0" }
+parsql-sqlite = { path = "parsql-sqlite", version = "0.6.0" }
+parsql-postgres = { path = "parsql-postgres", version = "0.6.0" }
+parsql-tokio-postgres = { path = "parsql-tokio-postgres", version = "0.6.0" }
+parsql-deadpool-postgres = { path = "parsql-deadpool-postgres", version = "0.6.0" }
+parsql-scramdb = { path = "parsql-scramdb", version = "0.6.0" }
 
 [dependencies]
+parsql-core = { workspace = true }
 parsql-macros = { workspace = true }
+parsql-migrations = { workspace = true, optional = true }
 parsql-sqlite = { workspace = true, optional = true }
 parsql-postgres = { workspace = true, optional = true }
 parsql-tokio-postgres = { workspace = true, optional = true }
 parsql-deadpool-postgres = { workspace = true, optional = true }
+parsql-scramdb = { workspace = true, optional = true }
 
 # Database driver dependencies (optional)
-rusqlite = { version = "0.37", optional = true }
-postgres = { version = "0.19", optional = true }
 tokio-postgres = { version = "0.7", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
 
 [workspace.lints.clippy]
 cast_possible_truncation = 'deny'
 cast_possible_wrap = 'deny'
 cast_sign_loss = 'deny'
 disallowed_methods = 'deny'
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -40,6 +40,7 @@ pub struct MigrationDetails {
 
 impl MigrationDetails {
     /// Create a new migration details instance
+    #[must_use]
     pub fn new(version: i64, name: String) -> Self {
         Self {
             version,
@@ -90,7 +91,7 @@ pub struct MigrationStatus {
 }
 
 /// Report of migration operations
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MigrationReport {
     /// Successfully applied migrations
     pub successful: Vec<MigrationResult>,
@@ -108,6 +109,7 @@ pub struct MigrationReport {
 
 impl MigrationReport {
     /// Create a new migration report
+    #[must_use]
     pub fn new() -> Self {
         Self {
             started_at: Utc::now(),
@@ -139,21 +141,25 @@ impl MigrationReport {
     }
     
     /// Get the number of successful migrations
+    #[must_use]
     pub fn successful_count(&self) -> usize {
         self.successful.len()
     }
     
     /// Get the number of failed migrations
+    #[must_use]
     pub fn failed_count(&self) -> usize {
         self.failed.len()
     }
     
     /// Check if all migrations were successful
+    #[must_use]
     pub fn is_success(&self) -> bool {
         self.failed.is_empty()
     }
     
     /// Get a summary of the report
+    #[must_use]
     pub fn summary(&self) -> String {
         format!(
             "Migration Report: {} successful, {} failed, {} skipped ({}ms)",
@@ -184,6 +190,7 @@ pub struct MigrationResult {
 
 impl MigrationResult {
     /// Create a successful migration result
+    #[must_use]
     pub fn success(version: i64, name: String, execution_time_ms: i64) -> Self {
         Self {
             version,
@@ -196,6 +203,7 @@ impl MigrationResult {
     }
     
     /// Create a failed migration result
+    #[must_use]
     pub fn failure(version: i64, name: String, error: String, execution_time_ms: i64) -> Self {
         Self {
             version,
@@ -217,13 +225,13 @@ pub struct TableConfig {
     pub version_column: String,
     /// Name of the name column
     pub name_column: String,
-    /// Name of the applied_at column
+    /// Name of the `applied_at` column
     pub applied_at_column: String,
     /// Name of the checksum column
     pub checksum_column: String,
-    /// Name of the execution_time_ms column
+    /// Name of the `execution_time_ms` column
     pub execution_time_column: String,
-    /// Name of the rolled_back_at column
+    /// Name of the `rolled_back_at` column
     pub rolled_back_at_column: String,
 }
 

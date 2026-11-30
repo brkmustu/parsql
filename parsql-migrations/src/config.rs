@@ -5,6 +5,7 @@ use std::time::Duration;
 
 /// Configuration for the migration runner
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct MigrationConfig {
     /// Table configuration
     pub table: TableConfig,
@@ -56,84 +57,97 @@ impl Default for MigrationConfig {
 
 impl MigrationConfig {
     /// Create a new configuration with default values
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
     
     /// Set the table name for migrations
+    #[must_use]
     pub fn with_table_name(mut self, name: impl Into<String>) -> Self {
         self.table.table_name = name.into();
         self
     }
     
     /// Enable or disable transactions per migration
+    #[must_use]
     pub fn with_transactions(mut self, enabled: bool) -> Self {
         self.transaction_per_migration = enabled;
         self
     }
     
     /// Set the lock timeout
+    #[must_use]
     pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
         self.lock_timeout = Some(timeout);
         self
     }
     
     /// Disable lock timeout
+    #[must_use]
     pub fn without_lock_timeout(mut self) -> Self {
         self.lock_timeout = None;
         self
     }
     
     /// Enable or disable checksum verification
+    #[must_use]
     pub fn with_checksum_verification(mut self, enabled: bool) -> Self {
         self.verify_checksums = enabled;
         self
     }
     
     /// Allow out-of-order migrations
+    #[must_use]
     pub fn allow_out_of_order(mut self, enabled: bool) -> Self {
         self.allow_out_of_order = enabled;
         self
     }
     
     /// Set whether to auto-create the migrations table
+    #[must_use]
     pub fn with_auto_create_table(mut self, enabled: bool) -> Self {
         self.auto_create_table = enabled;
         self
     }
     
     /// Set maximum retries for transient errors
+    #[must_use]
     pub fn with_max_retries(mut self, retries: u32) -> Self {
         self.max_retries = retries;
         self
     }
     
     /// Set delay between retries
+    #[must_use]
     pub fn with_retry_delay(mut self, delay: Duration) -> Self {
         self.retry_delay = delay;
         self
     }
     
     /// Set whether to stop on error
+    #[must_use]
     pub fn stop_on_error(mut self, enabled: bool) -> Self {
         self.stop_on_error = enabled;
         self
     }
     
     /// Set custom create table SQL
+    #[must_use]
     pub fn with_create_table_sql(mut self, sql: impl Into<String>) -> Self {
         self.create_table_sql = Some(sql.into());
         self
     }
     
-    /// Get the SQL for creating the migrations table for PostgreSQL
+    /// Get the SQL for creating the migrations table for `PostgreSQL`
+    #[must_use]
     pub fn postgres_create_table_sql(&self) -> String {
         if let Some(ref sql) = self.create_table_sql {
             return sql.clone();
         }
         
         format!(
-            r#"CREATE TABLE IF NOT EXISTS {} (
+            r"CREATE TABLE IF NOT EXISTS {} (
                 {} BIGINT PRIMARY KEY,
                 {} VARCHAR(255) NOT NULL,
                 {} TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -141,7 +155,7 @@ impl MigrationConfig {
                 {} BIGINT,
                 {} BOOLEAN NOT NULL DEFAULT TRUE,
                 {} TIMESTAMP
-            )"#,
+            )",
             self.table.table_name,
             self.table.version_column,
             self.table.name_column,
@@ -153,14 +167,15 @@ impl MigrationConfig {
         )
     }
     
-    /// Get the SQL for creating the migrations table for SQLite
+    /// Get the SQL for creating the migrations table for `SQLite`
+    #[must_use]
     pub fn sqlite_create_table_sql(&self) -> String {
         if let Some(ref sql) = self.create_table_sql {
             return sql.clone();
         }
         
         format!(
-            r#"CREATE TABLE IF NOT EXISTS {} (
+            r"CREATE TABLE IF NOT EXISTS {} (
                 {} INTEGER PRIMARY KEY,
                 {} TEXT NOT NULL,
                 {} TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -168,7 +183,7 @@ impl MigrationConfig {
                 {} INTEGER,
                 {} INTEGER NOT NULL DEFAULT 1,
                 {} TEXT
-            )"#,
+            )",
             self.table.table_name,
             self.table.version_column,
             self.table.name_column,
@@ -188,6 +203,7 @@ pub struct MigrationConfigBuilder {
 
 impl MigrationConfigBuilder {
     /// Create a new builder
+    #[must_use]
     pub fn new() -> Self {
         Self {
             config: MigrationConfig::default(),
@@ -195,48 +211,56 @@ impl MigrationConfigBuilder {
     }
     
     /// Set the table name
+    #[must_use]
     pub fn table_name(mut self, name: impl Into<String>) -> Self {
         self.config.table.table_name = name.into();
         self
     }
     
     /// Enable transactions
+    #[must_use]
     pub fn with_transactions(mut self) -> Self {
         self.config.transaction_per_migration = true;
         self
     }
     
     /// Disable transactions
+    #[must_use]
     pub fn without_transactions(mut self) -> Self {
         self.config.transaction_per_migration = false;
         self
     }
     
     /// Set lock timeout
+    #[must_use]
     pub fn lock_timeout(mut self, timeout: Duration) -> Self {
         self.config.lock_timeout = Some(timeout);
         self
     }
     
     /// Enable checksum verification
+    #[must_use]
     pub fn verify_checksums(mut self) -> Self {
         self.config.verify_checksums = true;
         self
     }
     
     /// Disable checksum verification
+    #[must_use]
     pub fn skip_checksum_verification(mut self) -> Self {
         self.config.verify_checksums = false;
         self
     }
     
     /// Allow out-of-order migrations
+    #[must_use]
     pub fn allow_out_of_order(mut self) -> Self {
         self.config.allow_out_of_order = true;
         self
     }
     
     /// Build the configuration
+    #[must_use]
     pub fn build(self) -> MigrationConfig {
         self.config
     }

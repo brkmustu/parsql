@@ -36,32 +36,51 @@ fn test_run_migrations_success() {
 #[test]
 fn test_skip_already_applied_migrations() {
     let mut conn = TestConnection::new();
-    
-    // Pre-populate with an applied migration
+    let migrations = create_test_migrations();
+
+    // Pre-populate with an applied migration matching its checksum
     conn.add_migration(MigrationRecord {
         version: 1,
         name: "create_users_table".to_string(),
         applied_at: chrono::Utc::now(),
-        checksum: Some("test_checksum".to_string()),
+        checksum: Some(migrations[0].checksum()),
         execution_time_ms: Some(50),
     });
-    
+
     // Create a runner that allows out-of-order execution
-    let mut runner = MigrationRunner::with_config(
-        MigrationConfig::new().allow_out_of_order(true)
-    );
-    let migrations = create_test_migrations();
+    let mut runner =
+        MigrationRunner::with_config(MigrationConfig::new().allow_out_of_order(true));
     for migration in migrations {
         runner.add_migration(migration);
     }
-    
+
     // Run migrations
     let report = runner.run(&mut conn).unwrap();
-    
+
     // Migration 1 should be skipped
     assert_eq!(report.successful_count(), 2); // Only 2 and 3 should run
     assert_eq!(report.skipped.len(), 1);
     assert_eq!(report.skipped[0], 1);
+}
+
+#[test]
+fn test_checksum_mismatch_detected() {
+    let mut conn = TestConnection::new();
+    conn.add_migration(MigrationRecord {
+        version: 1,
+        name: "create_users_table".to_string(),
+        applied_at: chrono::Utc::now(),
+        checksum: Some("tampered_checksum".to_string()),
+        execution_time_ms: Some(10),
+    });
+
+    let mut runner = MigrationRunner::new();
+    for migration in create_test_migrations() {
+        runner.add_migration(migration);
+    }
+
+    let err = runner.run(&mut conn).unwrap_err();
+    assert!(matches!(err, MigrationError::ChecksumMismatch { version: 1, .. }));
 }
 
 #[test]

@@ -1,777 +1,745 @@
-use deadpool_postgres::{Pool, PoolError};
-use postgres::types::FromSqlOwned;
-//use postgres::types::FromSql;
-use crate::traits::{CrudOps, FromRow, SqlCommand, SqlParams, SqlQuery, UpdateParams};
-use tokio_postgres::{types::FromSql, Error, Row};
+// `'p` is required in `where T: SqlParams<dyn ToSql + Sync + 'p>` so borrowed `<'a>` entities compile.
+#![allow(clippy::needless_lifetimes)]
 
-// Daha basit bir yaklaşım: PoolError'dan genel bir Error oluştur
-fn pool_err_to_io_err(e: PoolError) -> Error {
-    // Bu özel fonksiyon tokio_postgres'in sağladığı timeout hatasını döndürür
-    // Güzel bir çözüm değil, ama çalışır bir örnek için kullanılabilir
-    let err = Error::__private_api_timeout();
+use deadpool_postgres::{GenericClient, Pool, PoolError};
+use parsql_core::dialect::Postgres;
+use parsql_core::error::{ParsqlError, ParsqlResult};
+use parsql_core::query::build_insert_many_sql;
+use parsql_core::trace_sql;
+use parsql_core::traits::{
+    DynamicQuery, FromRow, ParamBatch, SqlCommand, SqlInsert, SqlParams, SqlQuery, UpdateParams,
+};
+use tokio_postgres::{
+    types::{FromSql, ToSql},
+    Row,
+};
 
-    // Debug süreci için stderr'e hatayı yazdıralım
-    eprintln!("Pool bağlantı hatası: {}", e);
+use crate::traits::CrudOps;
 
-    err
+const PG_MAX_BATCH_PARAMS: usize = 65_000;
+
+pub(crate) fn map_pool_err(err: PoolError) -> ParsqlError {
+    ParsqlError::ConnectionPool(err.to_string())
 }
 
-/// # insert
-///
-/// Deadpool bağlantı havuzunu kullanarak veritabanına yeni bir kayıt ekler.
-///
-/// ## Parametreler
-/// - `pool`: Deadpool bağlantı havuzu
-/// - `entity`: Eklenecek veri nesnesi (SqlQuery ve SqlParams trait'lerini uygulamalıdır)
-///
-/// ## Dönüş Değeri
-/// - `Result<i64, Error>`: Başarılı olursa, eklenen kayıt ID'sini döndürür; başarısız olursa, Error döndürür
-///
-/// ## Yapı Tanımı
-/// Bu fonksiyonla kullanılan yapılar aşağıdaki derive makrolarıyla işaretlenmelidir:
-///
-/// ```rust,no_run
-/// #[derive(Insertable, SqlParams)]  // Gerekli makrolar
-/// #[table("tablo_adi")]            // Ekleme yapılacak tablo adı
-/// pub struct VeriModeli {
-///     pub alan1: String,
-///     pub alan2: i32,
-///     // ...
-/// }
-/// ```
-///
-/// - `Insertable`: Otomatik olarak SQL INSERT ifadeleri oluşturur
-/// - `SqlParams`: Otomatik olarak SQL parametreleri oluşturur
-/// - `#[table("tablo_adi")]`: Ekleme yapılacak tablo adını belirtir
-///
-/// ## Kullanım Örneği
-/// ```rust,no_run
-/// use deadpool_postgres::{Config, Runtime, Pool};
-/// use tokio_postgres::{NoTls, Error};
-/// use parsql::tokio_postgres::pool_crud_ops::insert;
-///
-/// #[derive(Insertable, SqlParams)]
-/// #[table("users")]
-/// pub struct InsertUser {
-///     pub name: String,
-///     pub email: String,
-///     pub state: i16,
-/// }
-///
-/// #[tokio::main]
-/// async fn main() -> Result<(), Error> {
-///     let mut cfg = Config::new();
-///     cfg.host = Some("localhost".to_string());
-///     cfg.dbname = Some("test".to_string());
-///     
-///     let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).unwrap();
-///
-///     let insert_user = InsertUser {
-///         name: "John".to_string(),
-///         email: "john@example.com".to_string(),
-///         state: 1_i16,
-///     };
-///
-///     let insert_result = insert(&pool, insert_user).await?;
-///     println!("Insert result: {:?}", insert_result);
-///     Ok(())
-/// }
-/// ```
-// pub async fn insert<T: SqlQuery + SqlParams, P:for<'a> FromSql<'a> + Send + Sync>(
-//     pool: &Pool,
-//     entity: T,
-// ) -> Result<P, Error> {
-//     let client = pool.get().await.map_err(pool_err_to_io_err)?;
-//     let sql = T::query();
+pub(crate) fn map_pg_err(err: tokio_postgres::Error) -> ParsqlError {
+    if let Some(db) = err.as_db_error() {
+        ParsqlError::from_pg_sqlstate(db.code().code(), db.constraint(), err.to_string())
+    } else {
+        ParsqlError::Database(err.to_string())
+    }
+}
 
-//     if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-//         println!("[PARSQL-TOKIO-POSTGRES-POOL] Execute SQL: {}", sql);
-//     }
+fn decode_first_col<S: for<'a> FromSql<'a>>(row: &Row) -> ParsqlResult<S> {
+    row.try_get::<_, S>(0)
+        .map_err(|e| ParsqlError::ColumnDecode {
+            column: "0".to_string(),
+            message: e.to_string(),
+        })
+}
 
-//     let params = entity.params();
-//     let row = client.query_one(&sql, &params).await?;
-//     row.try_get::<_, P>(0)
-// }
-
-pub async fn insert<T, P>(pool: &Pool, entity: T) -> Result<P, Error>
+pub(crate) async fn client_insert<'p, C: GenericClient + Sync, T>(
+    client: &C,
+    entity: &'p T,
+) -> ParsqlResult<u64>
 where
-    T: SqlCommand + SqlParams,
-    P: FromSqlOwned + Send + Sync,
+    T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
 {
-    let client = pool.get().await.map_err(pool_err_to_io_err)?;
-    let sql = T::query();
-
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-TOKIO-POSTGRES-POOL] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    let row = client.query_one(&sql, &params).await?;
-    row.try_get::<_, P>(0)
+    client_execute(client, entity).await
 }
 
-/// # update
-///
-/// Deadpool bağlantı havuzunu kullanarak veritabanındaki mevcut bir kaydı günceller.
-///
-/// ## Parametreler
-/// - `pool`: Deadpool bağlantı havuzu
-/// - `entity`: Güncelleme bilgilerini içeren veri nesnesi (SqlQuery ve UpdateParams trait'lerini uygulamalıdır)
-///
-/// ## Dönüş Değeri
-/// - `Result<bool, Error>`: Başarılı olursa, true döndürür; başarısız olursa, Error döndürür
-///
-/// ## Yapı Tanımı
-/// Bu fonksiyonla kullanılan yapılar aşağıdaki derive makrolarıyla işaretlenmelidir:
-///
-/// ```rust,no_run
-/// #[derive(Updateable, UpdateParams)]  // Gerekli makrolar
-/// #[table("tablo_adi")]               // Güncellenecek tablo adı
-/// #[update("alan1, alan2")]          // Güncellenecek alanlar (isteğe bağlı)
-/// #[where_clause("id = $")]            // Güncelleme koşulu
-/// pub struct VeriModeli {
-///     pub id: i32,                     // Koşulda kullanılan alanlar
-///     pub alan1: String,              // Güncellenecek alanlar
-///     pub alan2: i32,                 // Güncellenecek alanlar
-///     // ...
-/// }
-/// ```
-///
-/// - `Updateable`: Otomatik olarak SQL UPDATE ifadeleri oluşturur
-/// - `UpdateParams`: Otomatik olarak güncelleme parametreleri oluşturur
-/// - `#[table("tablo_adi")]`: Güncellenecek tablo adını belirtir
-/// - `#[update("alan1, alan2")]`: Hangi alanların güncelleneceğini belirtir (belirtilmezse, tüm alanlar güncellenir)
-/// - `#[where_clause("id = $")]`: Güncelleme koşulunu belirtir (`$` parametre değeri ile değiştirilir)
-///
-/// ## Kullanım Örneği
-/// ```rust,no_run
-/// use deadpool_postgres::{Config, Runtime, Pool};
-/// use tokio_postgres::{NoTls, Error};
-/// use parsql::tokio_postgres::pool_crud_ops::update;
-///
-/// #[derive(Updateable, UpdateParams)]
-/// #[table("users")]
-/// #[update("name, email")]
-/// #[where_clause("id = $")]
-/// pub struct UpdateUser {
-///     pub id: i32,
-///     pub name: String,
-///     pub email: String,
-///     pub state: i16,  // update özniteliğinde belirtilmediği için bu alan güncellenmez
-/// }
-///
-/// #[tokio::main]
-/// async fn main() -> Result<(), Error> {
-///     let mut cfg = Config::new();
-///     cfg.host = Some("localhost".to_string());
-///     cfg.dbname = Some("test".to_string());
-///     
-///     let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).unwrap();
-///
-///     let update_user = UpdateUser {
-///         id: 1,
-///         name: String::from("John"),
-///         email: String::from("john@example.com"),
-///         state: 2,
-///     };
-///
-///     let update_result = update(&pool, update_user).await?;
-///     println!("Update result: {:?}", update_result);
-///     Ok(())
-/// }
-/// ```
-pub async fn update<T: SqlCommand + UpdateParams>(pool: &Pool, entity: T) -> Result<bool, Error> {
-    let client = pool.get().await.map_err(pool_err_to_io_err)?;
-    let sql = T::query();
-
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-TOKIO-POSTGRES-POOL] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    match client.execute(&sql, &params).await {
-        Ok(_) => Ok(true),
-        Err(e) => Err(e),
-    }
-}
-
-/// # delete
-///
-/// Deadpool bağlantı havuzunu kullanarak veritabanından bir kaydı siler.
-///
-/// ## Parametreler
-/// - `pool`: Deadpool bağlantı havuzu
-/// - `entity`: Silme bilgilerini içeren veri nesnesi (SqlQuery ve SqlParams trait'lerini uygulamalıdır)
-///
-/// ## Dönüş Değeri
-/// - `Result<u64, Error>`: Başarılı olursa, silinen kayıt sayısını döndürür; başarısız olursa, Error döndürür
-///
-/// ## Yapı Tanımı
-/// Bu fonksiyonla kullanılan yapılar aşağıdaki derive makrolarıyla işaretlenmelidir:
-///
-/// ```rust,no_run
-/// #[derive(Deletable, SqlParams)]   // Gerekli makrolar
-/// #[table("tablo_adi")]             // Silinecek tablo adı
-/// #[where_clause("id = $")]          // Silme koşulu
-/// pub struct VeriModeli {
-///     pub id: i32,                   // Koşulda kullanılan alanlar
-///     // Diğer alanlar eklenebilir, ancak genellikle sadece koşul alanları gereklidir
-/// }
-/// ```
-///
-/// - `Deletable`: Otomatik olarak SQL DELETE ifadeleri oluşturur
-/// - `SqlParams`: Otomatik olarak SQL parametreleri oluşturur
-/// - `#[table("tablo_adi")]`: Silinecek tablo adını belirtir
-/// - `#[where_clause("id = $")]`: Silme koşulunu belirtir (`$` parametre değeri ile değiştirilir)
-///
-/// ## Kullanım Örneği
-/// ```rust,no_run
-/// use deadpool_postgres::{Config, Runtime, Pool};
-/// use tokio_postgres::{NoTls, Error};
-/// use parsql::tokio_postgres::pool_crud_ops::delete;
-///
-/// #[derive(Deletable, SqlParams)]
-/// #[table("users")]
-/// #[where_clause("id = $")]
-/// pub struct DeleteUser {
-///     pub id: i32,
-/// }
-///
-/// #[tokio::main]
-/// async fn main() -> Result<(), Error> {
-///     let mut cfg = Config::new();
-///     cfg.host = Some("localhost".to_string());
-///     cfg.dbname = Some("test".to_string());
-///     
-///     let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).unwrap();
-///
-///     let delete_user = DeleteUser { id: 6 };
-///     let delete_result = delete(&pool, delete_user).await?;
-///     
-///     println!("Delete result: {:?}", delete_result);
-///     Ok(())
-/// }
-/// ```
-pub async fn delete<T: SqlCommand + SqlParams>(pool: &Pool, entity: T) -> Result<u64, Error> {
-    let client = pool.get().await.map_err(pool_err_to_io_err)?;
-    let sql = T::query();
-
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-TOKIO-POSTGRES-POOL] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    client.execute(&sql, &params).await
-}
-
-/// # fetch
-///
-/// Deadpool bağlantı havuzunu kullanarak veritabanından bir kaydı alır.
-///
-/// ## Parametreler
-/// - `pool`: Deadpool bağlantı havuzu
-/// - `params`: Sorgu parametrelerini içeren veri nesnesi (SqlQuery, FromRow ve SqlParams trait'lerini uygulamalıdır)
-///
-/// ## Dönüş Değeri
-/// - `Result<T, Error>`: Başarılı olursa, alınan kaydı döndürür; başarısız olursa, Error döndürür
-///
-/// ## Yapı Tanımı
-/// Bu fonksiyonla kullanılan yapılar aşağıdaki derive makrolarıyla işaretlenmelidir:
-///
-/// ```rust,no_run
-/// #[derive(Queryable, SqlParams, FromRow)]   // Gerekli makrolar
-/// #[table("tablo_adi")]                     // Sorgulanacak tablo adı
-/// #[where_clause("id = $")]                  // Sorgu koşulu
-/// pub struct VeriModeli {
-///     pub id: i32,                          // Koşulda kullanılan alanlar
-///     pub alan1: String,                    // Getirilen veri alanları
-///     pub alan2: i32,                       // Getirilen veri alanları
-///     // ...
-/// }
-/// ```
-///
-/// - `Queryable`: Otomatik olarak SQL SELECT ifadeleri oluşturur
-/// - `SqlParams`: Otomatik olarak SQL parametreleri oluşturur
-/// - `FromRow`: Veritabanı satırını yapıya dönüştürür
-/// - `#[table("tablo_adi")]`: Sorgulanacak tablo adını belirtir
-/// - `#[where_clause("id = $")]`: Sorgu koşulunu belirtir (`$` parametre değeri ile değiştirilir)
-///
-/// ## Kullanım Örneği
-/// ```rust,no_run
-/// use deadpool_postgres::{Config, Runtime, Pool};
-/// use tokio_postgres::{NoTls, Error};
-/// use parsql::tokio_postgres::pool_crud_ops::fetch;
-///
-/// #[derive(Queryable, SqlParams, FromRow)]
-/// #[table("users")]
-/// #[where_clause("id = $")]
-/// pub struct GetUser {
-///     pub id: i32,
-///     pub name: String,
-///     pub email: String,
-///     pub state: i16,
-/// }
-///
-/// impl GetUser {
-///     pub fn new(id: i32) -> Self {
-///         Self {
-///             id,
-///             name: String::new(),
-///             email: String::new(),
-///             state: 0,
-///         }
-///     }
-/// }
-///
-/// #[tokio::main]
-/// async fn main() -> Result<(), Error> {
-///     let mut cfg = Config::new();
-///     cfg.host = Some("localhost".to_string());
-///     cfg.dbname = Some("test".to_string());
-///     
-///     let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).unwrap();
-///
-///     let user_params = GetUser::new(1);
-///     let user = fetch(&pool, &user_params).await?;
-///     
-///     println!("User: {:?}", user);
-///     Ok(())
-/// }
-/// ```
-pub async fn fetch<P, R>(pool: &Pool, params: &P) -> Result<R, Error>
+pub(crate) async fn client_execute<'p, C: GenericClient + Sync, T>(
+    client: &C,
+    command: &'p T,
+) -> ParsqlResult<u64>
 where
-    P: SqlQuery<R> + SqlParams,
-    R: FromRow,
+    T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
 {
-    let client = pool.get().await.map_err(pool_err_to_io_err)?;
-    let sql = P::query();
-
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-TOKIO-POSTGRES-POOL] Execute SQL: {}", sql);
-    }
-
-    let query_params = params.params();
-    let row = client.query_one(&sql, &query_params).await?;
-    R::from_row(&row)
+    let sql = T::SQL;
+    trace_sql!(sql, dialect = "postgres");
+    let stmt = client.prepare_cached(sql).await.map_err(map_pg_err)?;
+    let params = command.params()?;
+    let refs = params.as_refs();
+    client.execute(&stmt, refs.as_slice()).await.map_err(map_pg_err)
 }
 
-/// # fetch_all
-///
-/// Deadpool bağlantı havuzunu kullanarak veritabanından birden fazla kaydı alır.
-///
-/// ## Parametreler
-/// - `pool`: Deadpool bağlantı havuzu
-/// - `params`: Sorgu parametrelerini içeren veri nesnesi (SqlQuery, FromRow ve SqlParams trait'lerini uygulamalıdır)
-///
-/// ## Dönüş Değeri
-/// - `Result<Vec<T>, Error>`: Başarılı olursa, alınan kayıtları içeren bir vektör döndürür; başarısız olursa, Error döndürür
-///
-/// ## Yapı Tanımı
-/// Bu fonksiyonla kullanılan yapılar aşağıdaki derive makrolarıyla işaretlenmelidir:
-///
-/// ```rust,no_run
-/// #[derive(Queryable, SqlParams, FromRow)]   // Gerekli makrolar
-/// #[table("tablo_adi")]                     // Sorgulanacak tablo adı
-/// #[where_clause("state = $")]              // Sorgu koşulu
-/// pub struct VeriModeli {
-///     pub id: i32,                          // Alınacak alanlar
-///     pub alan1: String,                    // Alınacak alanlar
-///     pub alan2: i32,                       // Alınacak alanlar
-///     pub state: i16,                       // Koşulda kullanılan alanlar
-///     // ...
-/// }
-/// ```
-///
-/// - `Queryable`: Otomatik olarak SQL SELECT ifadeleri oluşturur
-/// - `SqlParams`: Otomatik olarak SQL parametreleri oluşturur
-/// - `FromRow`: Veritabanı satırını yapıya dönüştürür
-/// - `#[table("tablo_adi")]`: Sorgulanacak tablo adını belirtir
-/// - `#[where_clause("state = $")]`: Sorgu koşulunu belirtir (`$` parametre değeri ile değiştirilir)
-///
-/// ## Kullanım Örneği
-/// ```rust,no_run
-/// use deadpool_postgres::{Config, Runtime, Pool};
-/// use tokio_postgres::{NoTls, Error};
-/// use parsql::tokio_postgres::pool_crud_ops::fetch_all;
-///
-/// #[derive(Queryable, SqlParams, FromRow)]
-/// #[table("users")]
-/// #[where_clause("state = $")]
-/// pub struct ListUsers {
-///     pub id: i32,
-///     pub name: String,
-///     pub email: String,
-///     pub state: i16,
-/// }
-///
-/// impl ListUsers {
-///     pub fn new(state: i16) -> Self {
-///         Self {
-///             id: 0,
-///             name: String::new(),
-///             email: String::new(),
-///             state,
-///         }
-///     }
-/// }
-///
-/// #[tokio::main]
-/// async fn main() -> Result<(), Error> {
-///     let mut cfg = Config::new();
-///     cfg.host = Some("localhost".to_string());
-///     cfg.dbname = Some("test".to_string());
-///     
-///     let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).unwrap();
-///
-///     let user_params = ListUsers::new(1);
-///     let users = fetch_all(&pool, &user_params).await?;
-///     
-///     println!("Users: {:?}", users);
-///     Ok(())
-/// }
-/// ```
-pub async fn fetch_all<P, R>(pool: &Pool, params: &P) -> Result<Vec<R>, Error>
+pub(crate) async fn client_insert_returning<'p, C: GenericClient + Sync, T, P>(
+    client: &C,
+    entity: &'p T,
+) -> ParsqlResult<P>
 where
-    P: SqlQuery<R> + SqlParams,
-    R: FromRow,
+    T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P: for<'a> FromSql<'a> + Send + Sync,
 {
-    let client = pool.get().await.map_err(pool_err_to_io_err)?;
-    let sql = P::query();
-
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-TOKIO-POSTGRES-POOL] Execute SQL: {}", sql);
-    }
-
-    let query_params = params.params();
-    let rows = client.query(&sql, &query_params).await?;
-
-    let mut results = Vec::with_capacity(rows.len());
-    for row in rows {
-        results.push(R::from_row(&row)?);
-    }
-
-    Ok(results)
+    let sql = T::SQL;
+    trace_sql!(sql, dialect = "postgres");
+    let stmt = client.prepare_cached(sql).await.map_err(map_pg_err)?;
+    let params = entity.params()?;
+    let refs = params.as_refs();
+    let row = client
+        .query_opt(&stmt, refs.as_slice())
+        .await
+        .map_err(map_pg_err)?
+        .ok_or(ParsqlError::NotFound)?;
+    decode_first_col(&row)
 }
 
-/// # select
-///
-/// Deadpool bağlantı havuzunu kullanarak özel bir model dönüştürücü fonksiyon ile veritabanından bir kayıt seçer.
-///
-/// ## Parametreler
-/// - `pool`: Deadpool bağlantı havuzu
-/// - `entity`: Sorgu parametrelerini içeren veri nesnesi (SqlQuery ve SqlParams trait'lerini uygulamalıdır)
-/// - `to_model`: Satırı modele dönüştüren fonksiyon
-///
-/// ## Dönüş Değeri
-/// - `Result<R, Error>`: Başarılı olursa, dönüştürülen modeli döndürür; başarısız olursa, Error döndürür
-///
-/// ## Kullanım Örneği
-/// ```rust,no_run
-/// use deadpool_postgres::{Config, Runtime, Pool};
-/// use tokio_postgres::{NoTls, Error, Row};
-/// use parsql::tokio_postgres::pool_crud_ops::select;
-///
-/// #[derive(Queryable, SqlParams)]
-/// #[table("users")]
-/// #[where_clause("id = $")]
-/// pub struct UserQuery {
-///     pub id: i32,
-/// }
-///
-/// pub struct UserModel {
-///     pub id: i32,
-///     pub name: String,
-///     pub email: String,
-///     pub is_active: bool,
-/// }
-///
-/// impl UserQuery {
-///     pub fn new(id: i32) -> Self {
-///         Self { id }
-///     }
-/// }
-///
-/// fn row_to_user(row: &Row) -> Result<UserModel, Error> {
-///     Ok(UserModel {
-///         id: row.try_get("id")?,
-///         name: row.try_get("name")?,
-///         email: row.try_get("email")?,
-///         is_active: row.try_get::<_, i16>("state")? == 1,
-///     })
-/// }
-///
-/// #[tokio::main]
-/// async fn main() -> Result<(), Error> {
-///     let mut cfg = Config::new();
-///     cfg.host = Some("localhost".to_string());
-///     cfg.dbname = Some("test".to_string());
-///     
-///     let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).unwrap();
-///
-///     let query = UserQuery::new(1);
-///     let user = select(&pool, query, row_to_user).await?;
-///     
-///     println!("User: {:?}", user);
-///     Ok(())
-/// }
-/// ```
-pub async fn select<T: SqlQuery<T> + SqlParams, R, F>(
-    pool: &Pool,
-    entity: T,
-    to_model: F,
-) -> Result<R, Error>
+pub(crate) async fn client_insert_many<'p, C: GenericClient + Sync, T>(
+    client: &C,
+    entities: &'p [T],
+) -> ParsqlResult<u64>
 where
-    F: Fn(&Row) -> Result<R, Error>,
+    T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
 {
-    let client = pool.get().await.map_err(pool_err_to_io_err)?;
-    let sql = T::query();
-
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-TOKIO-POSTGRES-POOL] Execute SQL: {}", sql);
+    if entities.is_empty() {
+        return Ok(0);
+    }
+    if entities.len() == 1 {
+        return client_insert(client, &entities[0]).await;
     }
 
-    let params = entity.params();
-    let row = client.query_one(&sql, &params).await?;
+    let col_count = T::COLUMNS.len().max(1);
+    let chunk_size = (PG_MAX_BATCH_PARAMS / col_count).max(1);
+    let mut total_affected = 0u64;
+
+    for chunk in entities.chunks(chunk_size) {
+        let sql = build_insert_many_sql::<Postgres>(
+            T::TABLE_SQL,
+            T::COLUMNS,
+            chunk.len(),
+            T::ON_CONFLICT_SQL,
+        )?;
+        trace_sql!(&sql, dialect = "postgres", batch_rows = chunk.len());
+
+        let mut params = ParamBatch::with_capacity(chunk.len() * col_count);
+        for entity in chunk {
+            entity.write_params(&mut params)?;
+        }
+        let refs = params.as_refs();
+
+        let affected = client
+            .execute(&sql, refs.as_slice())
+            .await
+            .map_err(map_pg_err)?;
+        total_affected = total_affected.saturating_add(affected);
+    }
+
+    Ok(total_affected)
+}
+
+pub(crate) async fn client_update<'p, C: GenericClient + Sync, T>(
+    client: &C,
+    entity: &'p T,
+) -> ParsqlResult<u64>
+where
+    T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+{
+    let sql = T::SQL;
+    trace_sql!(sql, dialect = "postgres");
+    let stmt = client.prepare_cached(sql).await.map_err(map_pg_err)?;
+    let params = entity.params()?;
+    let refs = params.as_refs();
+    client.execute(&stmt, refs.as_slice()).await.map_err(map_pg_err)
+}
+
+pub(crate) async fn client_update_returning_opt<'p, C: GenericClient + Sync, T>(
+    client: &C,
+    entity: &'p T,
+) -> ParsqlResult<Option<T::Result>>
+where
+    T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+    T::Result: FromRow<Row, Error = ParsqlError> + Send,
+{
+    let sql = T::SQL;
+    trace_sql!(sql, dialect = "postgres");
+    let stmt = client.prepare_cached(sql).await.map_err(map_pg_err)?;
+    let params = entity.params()?;
+    let refs = params.as_refs();
+    let row = client
+        .query_opt(&stmt, refs.as_slice())
+        .await
+        .map_err(map_pg_err)?;
+    row.map(|r| T::Result::from_row(&r)).transpose()
+}
+
+pub(crate) async fn client_delete<'p, C: GenericClient + Sync, T>(
+    client: &C,
+    entity: &'p T,
+) -> ParsqlResult<u64>
+where
+    T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+{
+    client_execute(client, entity).await
+}
+
+pub(crate) async fn client_fetch_optional<'p, C: GenericClient + Sync, P>(
+    client: &C,
+    params: &'p P,
+) -> ParsqlResult<Option<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: FromRow<Row, Error = ParsqlError> + Send,
+{
+    let sql = P::SQL;
+    trace_sql!(sql, dialect = "postgres");
+    let stmt = client.prepare_cached(sql).await.map_err(map_pg_err)?;
+    let query_params = params.params()?;
+    let refs = query_params.as_refs();
+    let row = client
+        .query_opt(&stmt, refs.as_slice())
+        .await
+        .map_err(map_pg_err)?;
+    row.map(|r| P::Result::from_row(&r)).transpose()
+}
+
+pub(crate) async fn client_fetch_all<'p, C: GenericClient + Sync, P>(
+    client: &C,
+    params: &'p P,
+) -> ParsqlResult<Vec<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: FromRow<Row, Error = ParsqlError> + Send,
+{
+    let sql = P::SQL;
+    trace_sql!(sql, dialect = "postgres");
+    let stmt = client.prepare_cached(sql).await.map_err(map_pg_err)?;
+    let query_params = params.params()?;
+    let refs = query_params.as_refs();
+    let rows = client
+        .query(&stmt, refs.as_slice())
+        .await
+        .map_err(map_pg_err)?;
+    rows.iter().map(P::Result::from_row).collect()
+}
+
+pub(crate) async fn client_fetch_scalar<'p, C: GenericClient + Sync, P>(
+    client: &C,
+    params: &'p P,
+) -> ParsqlResult<P::Result>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: for<'a> FromSql<'a> + Send,
+{
+    client_fetch_scalar_opt(client, params)
+        .await?
+        .ok_or(ParsqlError::NotFound)
+}
+
+pub(crate) async fn client_fetch_scalar_opt<'p, C: GenericClient + Sync, P>(
+    client: &C,
+    params: &'p P,
+) -> ParsqlResult<Option<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: for<'a> FromSql<'a> + Send,
+{
+    let sql = P::SQL;
+    trace_sql!(sql, dialect = "postgres");
+    let stmt = client.prepare_cached(sql).await.map_err(map_pg_err)?;
+    let query_params = params.params()?;
+    let refs = query_params.as_refs();
+    let row = client
+        .query_opt(&stmt, refs.as_slice())
+        .await
+        .map_err(map_pg_err)?;
+    row.as_ref().map(decode_first_col).transpose()
+}
+
+pub(crate) async fn client_fetch_exists<'p, C: GenericClient + Sync, P>(
+    client: &C,
+    params: &'p P,
+) -> ParsqlResult<bool>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+{
+    let sql = P::SQL;
+    trace_sql!(sql, dialect = "postgres");
+    let stmt = client.prepare_cached(sql).await.map_err(map_pg_err)?;
+    let query_params = params.params()?;
+    let refs = query_params.as_refs();
+    let row = client
+        .query_opt(&stmt, refs.as_slice())
+        .await
+        .map_err(map_pg_err)?;
+    Ok(row.is_some())
+}
+
+pub(crate) async fn client_filter<'p, C: GenericClient + Sync, Q>(
+    client: &C,
+    query: &'p Q,
+) -> ParsqlResult<Vec<Q::Result>>
+where
+    Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
+    Q::Result: FromRow<Row, Error = ParsqlError> + Send,
+{
+    let (sql, params) = query.build_query()?;
+    trace_sql!(&sql, dialect = "postgres");
+    let rows = client.query(&sql, &params).await.map_err(map_pg_err)?;
+    rows.iter().map(Q::Result::from_row).collect()
+}
+
+pub(crate) async fn client_count<'p, C: GenericClient + Sync, Q>(
+    client: &C,
+    query: &'p Q,
+) -> ParsqlResult<i64>
+where
+    Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
+{
+    let (sql, params) = query.build_count_query()?;
+    trace_sql!(&sql, dialect = "postgres");
+    let row = client
+        .query_opt(&sql, &params)
+        .await
+        .map_err(map_pg_err)?
+        .ok_or(ParsqlError::NotFound)?;
+    decode_first_col(&row)
+}
+
+pub(crate) async fn client_exists<'p, C: GenericClient + Sync, Q>(
+    client: &C,
+    query: &'p Q,
+) -> ParsqlResult<bool>
+where
+    Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
+{
+    let (sql, params) = query.build_exists_query()?;
+    trace_sql!(&sql, dialect = "postgres");
+    let row = client
+        .query_opt(&sql, &params)
+        .await
+        .map_err(map_pg_err)?;
+    Ok(row.is_some())
+}
+
+pub(crate) async fn client_select<'p, C: GenericClient + Sync, P, F, R>(
+    client: &C,
+    params: &'p P,
+    mut to_model: F,
+) -> ParsqlResult<R>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    F: FnMut(&Row) -> ParsqlResult<R> + Send,
+    R: Send,
+{
+    let sql = P::SQL;
+    trace_sql!(sql, dialect = "postgres");
+    let stmt = client.prepare_cached(sql).await.map_err(map_pg_err)?;
+    let query_params = params.params()?;
+    let refs = query_params.as_refs();
+    let row = client
+        .query_opt(&stmt, refs.as_slice())
+        .await
+        .map_err(map_pg_err)?
+        .ok_or(ParsqlError::NotFound)?;
     to_model(&row)
 }
 
-/// # select_all
-///
-/// Deadpool bağlantı havuzunu kullanarak özel bir model dönüştürücü fonksiyon ile veritabanından birden fazla kayıt seçer.
-///
-/// ## Parametreler
-/// - `pool`: Deadpool bağlantı havuzu
-/// - `entity`: Sorgu parametrelerini içeren veri nesnesi (SqlQuery ve SqlParams trait'lerini uygulamalıdır)
-/// - `to_model`: Satırı modele dönüştüren fonksiyon
-///
-/// ## Dönüş Değeri
-/// - `Result<Vec<R>, Error>`: Başarılı olursa, dönüştürülen modelleri içeren bir vektör döndürür; başarısız olursa, Error döndürür
-///
-/// ## Kullanım Örneği
-/// ```rust,no_run
-/// use deadpool_postgres::{Config, Runtime, Pool};
-/// use tokio_postgres::{NoTls, Error, Row};
-/// use parsql::tokio_postgres::pool_crud_ops::select_all;
-///
-/// #[derive(Queryable, SqlParams)]
-/// #[table("users")]
-/// #[where_clause("state = $")]
-/// pub struct UsersQuery {
-///     pub state: i16,
-/// }
-///
-/// pub struct UserModel {
-///     pub id: i32,
-///     pub name: String,
-///     pub email: String,
-///     pub is_active: bool,
-/// }
-///
-/// impl UsersQuery {
-///     pub fn new(state: i16) -> Self {
-///         Self { state }
-///     }
-/// }
-///
-/// fn row_to_user(row: &Row) -> UserModel {
-///     UserModel {
-///         id: row.get("id"),
-///         name: row.get("name"),
-///         email: row.get("email"),
-///         is_active: row.get::<_, i16>("state") == 1,
-///     }
-/// }
-///
-/// #[tokio::main]
-/// async fn main() -> Result<(), Error> {
-///     let mut cfg = Config::new();
-///     cfg.host = Some("localhost".to_string());
-///     cfg.dbname = Some("test".to_string());
-///     
-///     let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).unwrap();
-///
-///     let query = UsersQuery::new(1);
-///     let users = select_all(&pool, query, row_to_user).await?;
-///     
-///     println!("Users: {:?}", users);
-///     Ok(())
-/// }
-/// ```
-pub async fn select_all<T: SqlQuery<T> + SqlParams, R, F>(
-    pool: &Pool,
-    entity: T,
+pub(crate) async fn client_select_all<'p, C: GenericClient + Sync, P, F, R>(
+    client: &C,
+    params: &'p P,
     to_model: F,
-) -> Result<Vec<R>, Error>
+) -> ParsqlResult<Vec<R>>
 where
-    F: Fn(&Row) -> R,
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    F: FnMut(&Row) -> ParsqlResult<R> + Send,
+    R: Send,
 {
-    let client = pool.get().await.map_err(pool_err_to_io_err)?;
-    let sql = T::query();
-
-    if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-        println!("[PARSQL-TOKIO-POSTGRES-POOL] Execute SQL: {}", sql);
-    }
-
-    let params = entity.params();
-    let rows = client.query(&sql, &params).await?;
-
-    let mut results = Vec::with_capacity(rows.len());
-    for row in rows {
-        results.push(to_model(&row));
-    }
-
-    Ok(results)
+    let sql = P::SQL;
+    trace_sql!(sql, dialect = "postgres");
+    let stmt = client.prepare_cached(sql).await.map_err(map_pg_err)?;
+    let query_params = params.params()?;
+    let refs = query_params.as_refs();
+    let rows = client
+        .query(&stmt, refs.as_slice())
+        .await
+        .map_err(map_pg_err)?;
+    rows.iter().map(to_model).collect()
 }
 
-// Deprecated functions for backward compatibility
-#[deprecated(
-    since = "0.2.0",
-    note = "Renamed to `fetch`. Please use `fetch` function instead."
-)]
-pub async fn get<T: SqlQuery<T> + FromRow + SqlParams>(
-    pool: &Pool,
-    params: &T,
-) -> Result<T, Error> {
-    fetch(pool, params).await
-}
-
-#[deprecated(
-    since = "0.2.0",
-    note = "Renamed to `fetch_all`. Please use `fetch_all` function instead."
-)]
-pub async fn get_all<T: SqlQuery<T> + FromRow + SqlParams>(
-    pool: &Pool,
-    params: &T,
-) -> Result<Vec<T>, Error> {
-    fetch_all(pool, params).await
-}
-
-/// CrudOps trait implementation for deadpool_postgres::Client
 #[async_trait::async_trait]
 impl CrudOps for Pool {
-    async fn insert<T, P: for<'a> FromSql<'a> + Send + Sync>(&self, entity: T) -> Result<P, Error>
+    async fn insert<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
     where
-        T: SqlCommand + SqlParams + Send + Sync,
+        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
     {
-        let client = self.get().await.map_err(pool_err_to_io_err)?;
-        let sql = T::query();
-
-        if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-            println!("[PARSQL-DEADPOOL-POSTGRES] Execute SQL: {}", sql);
-        }
-
-        let params = entity.params();
-        let row = client.query_one(&sql, &params).await?;
-        row.try_get::<_, P>(0)
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_insert(&client, entity).await
     }
 
-    async fn update<T>(&self, entity: T) -> Result<u64, Error>
+    async fn exec<'p, T>(&self, command: &'p T) -> ParsqlResult<u64>
     where
-        T: SqlCommand + UpdateParams + Send + Sync,
+        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
     {
-        let client = self.get().await.map_err(pool_err_to_io_err)?;
-        let sql = T::query();
-
-        if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-            println!("[PARSQL-DEADPOOL-POSTGRES] Execute SQL: {}", sql);
-        }
-
-        let params = entity.params();
-        client.execute(&sql, &params).await
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_execute(&client, command).await
     }
 
-    async fn delete<T>(&self, entity: T) -> Result<u64, Error>
+    async fn insert_returning<'p, T, P>(&self, entity: &'p T) -> ParsqlResult<P>
     where
-        T: SqlCommand + SqlParams + Send + Sync,
+        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        P: for<'a> FromSql<'a> + Send + Sync,
     {
-        let client = self.get().await.map_err(pool_err_to_io_err)?;
-        let sql = T::query();
-
-        if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-            println!("[PARSQL-DEADPOOL-POSTGRES] Execute SQL: {}", sql);
-        }
-
-        let params = entity.params();
-        client.execute(&sql, &params).await
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_insert_returning(&client, entity).await
     }
 
-    async fn fetch<P, R>(&self, params: &P) -> Result<R, Error>
+    async fn insert_many<'p, T>(&self, entities: &'p [T]) -> ParsqlResult<u64>
     where
-        P: SqlQuery<R> + SqlParams + Send + Sync,
-        R: FromRow + Send + Sync,
+        T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
     {
-        let client = self.get().await.map_err(pool_err_to_io_err)?;
-        let sql = P::query();
-
-        if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-            println!("[PARSQL-DEADPOOL-POSTGRES] Execute SQL: {}", sql);
-        }
-
-        let query_params = params.params();
-        let row = client.query_one(&sql, &query_params).await?;
-        R::from_row(&row)
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_insert_many(&client, entities).await
     }
 
-    async fn fetch_all<P, R>(&self, params: &P) -> Result<Vec<R>, Error>
+    async fn update<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
     where
-        P: SqlQuery<R> + SqlParams + Send + Sync,
-        R: FromRow + Send + Sync,
+        T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
     {
-        let client = self.get().await.map_err(pool_err_to_io_err)?;
-        let sql = P::query();
-
-        if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-            println!("[PARSQL-DEADPOOL-POSTGRES] Execute SQL: {}", sql);
-        }
-
-        let query_params = params.params();
-        let rows = client.query(&sql, &query_params).await?;
-
-        let mut results = Vec::with_capacity(rows.len());
-        for row in rows {
-            results.push(R::from_row(&row)?);
-        }
-
-        Ok(results)
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_update(&client, entity).await
     }
 
-    async fn select<T, R, F>(&self, entity: T, to_model: F) -> Result<R, Error>
+    async fn update_returning<'p, T>(&self, entity: &'p T) -> ParsqlResult<T::Result>
     where
-        T: SqlQuery<T> + SqlParams + Send + Sync,
-        F: FnOnce(&Row) -> Result<R, Error> + Send + Sync,
+        T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+        T::Result: FromRow<Row, Error = ParsqlError> + Send,
     {
-        let client = self.get().await.map_err(pool_err_to_io_err)?;
-        let sql = T::query();
-
-        if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-            println!("[PARSQL-DEADPOOL-POSTGRES] Execute SQL: {}", sql);
-        }
-
-        let params = entity.params();
-        let row = client.query_one(&sql, &params).await?;
-        to_model(&row)
+        self.update_returning_opt(entity)
+            .await?
+            .ok_or(ParsqlError::NotFound)
     }
 
-    async fn select_all<T, R, F>(&self, entity: T, to_model: F) -> Result<Vec<R>, Error>
+    async fn update_returning_opt<'p, T>(&self, entity: &'p T) -> ParsqlResult<Option<T::Result>>
     where
-        T: SqlQuery<T> + SqlParams + Send + Sync,
-        F: Fn(&Row) -> R + Send + Sync,
+        T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+        T::Result: FromRow<Row, Error = ParsqlError> + Send,
     {
-        let client = self.get().await.map_err(pool_err_to_io_err)?;
-        let sql = T::query();
-
-        if std::env::var("PARSQL_TRACE").unwrap_or_default() == "1" {
-            println!("[PARSQL-DEADPOOL-POSTGRES] Execute SQL: {}", sql);
-        }
-
-        let params = entity.params();
-        let rows = client.query(&sql, &params).await?;
-
-        let mut results = Vec::with_capacity(rows.len());
-        for row in rows {
-            results.push(to_model(&row));
-        }
-
-        Ok(results)
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_update_returning_opt(&client, entity).await
     }
+
+    async fn update_optimistic<'p, T>(&self, entity: &'p T) -> ParsqlResult<()>
+    where
+        T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+    {
+        let affected = self.update(entity).await?;
+        ParsqlError::require_affected(
+            affected,
+            "optimistic lock conflict: row version mismatch or row not found",
+        )
+    }
+
+    async fn delete<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
+    where
+        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    {
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_delete(&client, entity).await
+    }
+
+    async fn fetch<'p, P>(&self, params: &'p P) -> ParsqlResult<P::Result>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        P::Result: FromRow<Row, Error = ParsqlError> + Send,
+    {
+        self.fetch_optional(params)
+            .await?
+            .ok_or(ParsqlError::NotFound)
+    }
+
+    async fn fetch_optional<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        P::Result: FromRow<Row, Error = ParsqlError> + Send,
+    {
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_fetch_optional(&client, params).await
+    }
+
+    async fn fetch_one_opt<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        P::Result: FromRow<Row, Error = ParsqlError> + Send,
+    {
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_fetch_optional(&client, params).await
+    }
+
+    async fn fetch_all<'p, P>(&self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        P::Result: FromRow<Row, Error = ParsqlError> + Send,
+    {
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_fetch_all(&client, params).await
+    }
+
+    async fn fetch_scalar<'p, P>(&self, params: &'p P) -> ParsqlResult<P::Result>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        P::Result: for<'a> FromSql<'a> + Send,
+    {
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_fetch_scalar(&client, params).await
+    }
+
+    async fn fetch_scalar_opt<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        P::Result: for<'a> FromSql<'a> + Send,
+    {
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_fetch_scalar_opt(&client, params).await
+    }
+
+    async fn fetch_exists<'p, P>(&self, params: &'p P) -> ParsqlResult<bool>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    {
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_fetch_exists(&client, params).await
+    }
+
+    async fn filter<'p, Q>(&self, query: &'p Q) -> ParsqlResult<Vec<Q::Result>>
+    where
+        Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
+        Q::Result: FromRow<Row, Error = ParsqlError> + Send,
+    {
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_filter(&client, query).await
+    }
+
+    async fn count<'p, Q>(&self, query: &'p Q) -> ParsqlResult<i64>
+    where
+        Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
+    {
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_count(&client, query).await
+    }
+
+    async fn exists<'p, Q>(&self, query: &'p Q) -> ParsqlResult<bool>
+    where
+        Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
+    {
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_exists(&client, query).await
+    }
+
+    async fn select<'p, P, F, R>(&self, params: &'p P, to_model: F) -> ParsqlResult<R>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        F: FnMut(&Row) -> ParsqlResult<R> + Send,
+        R: Send,
+    {
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_select(&client, params, to_model).await
+    }
+
+    async fn select_all<'p, P, F, R>(&self, params: &'p P, to_model: F) -> ParsqlResult<Vec<R>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        F: FnMut(&Row) -> ParsqlResult<R> + Send,
+        R: Send,
+    {
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_select_all(&client, params, to_model).await
+    }
+}
+
+/// Inserts a record via the connection pool and returns the number of affected rows.
+pub async fn insert<'p, T>(pool: &Pool, entity: &'p T) -> ParsqlResult<u64>
+where
+    T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+{
+    CrudOps::insert(pool, entity).await
+}
+
+/// Executes any static SQL command via the connection pool and returns affected rows.
+pub async fn exec<'p, T>(pool: &Pool, command: &'p T) -> ParsqlResult<u64>
+where
+    T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+{
+    CrudOps::exec(pool, command).await
+}
+
+/// Inserts a record with `RETURNING` via the connection pool.
+pub async fn insert_returning<'p, T, P>(pool: &Pool, entity: &'p T) -> ParsqlResult<P>
+where
+    T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P: for<'a> FromSql<'a> + Send + Sync,
+{
+    CrudOps::insert_returning(pool, entity).await
+}
+
+/// Inserts multiple records via the connection pool in chunked multi-row `INSERT` batches.
+pub async fn insert_many<'p, T>(pool: &Pool, entities: &'p [T]) -> ParsqlResult<u64>
+where
+    T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+{
+    CrudOps::insert_many(pool, entities).await
+}
+
+/// Updates records via the connection pool and returns the number of affected rows.
+pub async fn update<'p, T>(pool: &Pool, entity: &'p T) -> ParsqlResult<u64>
+where
+    T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+{
+    CrudOps::update(pool, entity).await
+}
+
+/// Updates records with `RETURNING` via the connection pool, returning [`ParsqlError::NotFound`]
+/// when zero rows matched.
+pub async fn update_returning<'p, T>(pool: &Pool, entity: &'p T) -> ParsqlResult<T::Result>
+where
+    T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+    T::Result: FromRow<Row, Error = ParsqlError> + Send,
+{
+    CrudOps::update_returning(pool, entity).await
+}
+
+/// Updates records with `RETURNING` via the connection pool (`Ok(None)` when zero rows matched).
+pub async fn update_returning_opt<'p, T>(
+    pool: &Pool,
+    entity: &'p T,
+) -> ParsqlResult<Option<T::Result>>
+where
+    T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+    T::Result: FromRow<Row, Error = ParsqlError> + Send,
+{
+    CrudOps::update_returning_opt(pool, entity).await
+}
+
+/// Updates records via the connection pool, returning [`ParsqlError::Conflict`] when zero rows matched.
+pub async fn update_optimistic<'p, T>(pool: &Pool, entity: &'p T) -> ParsqlResult<()>
+where
+    T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+{
+    CrudOps::update_optimistic(pool, entity).await
+}
+
+/// Deletes records via the connection pool and returns the number of affected rows.
+pub async fn delete<'p, T>(pool: &Pool, entity: &'p T) -> ParsqlResult<u64>
+where
+    T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+{
+    CrudOps::delete(pool, entity).await
+}
+
+/// Fetches a single record via the connection pool, returning [`ParsqlError::NotFound`] if none matched.
+pub async fn fetch<'p, P>(pool: &Pool, params: &'p P) -> ParsqlResult<P::Result>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: FromRow<Row, Error = ParsqlError> + Send,
+{
+    CrudOps::fetch(pool, params).await
+}
+
+/// Fetches an optional single record via the connection pool.
+pub async fn fetch_optional<'p, P>(
+    pool: &Pool,
+    params: &'p P,
+) -> ParsqlResult<Option<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: FromRow<Row, Error = ParsqlError> + Send,
+{
+    CrudOps::fetch_optional(pool, params).await
+}
+
+/// Alias for [`fetch_optional`], matching [`fetch_scalar_opt`].
+pub async fn fetch_one_opt<'p, P>(
+    pool: &Pool,
+    params: &'p P,
+) -> ParsqlResult<Option<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: FromRow<Row, Error = ParsqlError> + Send,
+{
+    CrudOps::fetch_one_opt(pool, params).await
+}
+
+/// Fetches all matching records via the connection pool.
+pub async fn fetch_all<'p, P>(pool: &Pool, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: FromRow<Row, Error = ParsqlError> + Send,
+{
+    CrudOps::fetch_all(pool, params).await
+}
+
+/// Executes a static query via the connection pool and decodes the first column of the first row
+/// as `P::Result`.
+pub async fn fetch_scalar<'p, P>(pool: &Pool, params: &'p P) -> ParsqlResult<P::Result>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: for<'a> FromSql<'a> + Send,
+{
+    CrudOps::fetch_scalar(pool, params).await
+}
+
+/// Executes a static query via the connection pool and decodes an optional scalar (`Ok(None)` if no
+/// row matched).
+pub async fn fetch_scalar_opt<'p, P>(pool: &Pool, params: &'p P) -> ParsqlResult<Option<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: for<'a> FromSql<'a> + Send,
+{
+    CrudOps::fetch_scalar_opt(pool, params).await
+}
+
+/// Executes a static query via the connection pool and returns `true` if at least one row matched.
+pub async fn fetch_exists<'p, P>(pool: &Pool, params: &'p P) -> ParsqlResult<bool>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+{
+    CrudOps::fetch_exists(pool, params).await
+}
+
+/// Executes a runtime dynamic [`DynamicQuery`] via the connection pool.
+pub async fn filter<'p, Q>(pool: &Pool, query: &'p Q) -> ParsqlResult<Vec<Q::Result>>
+where
+    Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
+    Q::Result: FromRow<Row, Error = ParsqlError> + Send,
+{
+    CrudOps::filter(pool, query).await
+}
+
+/// Executes a `SELECT COUNT(*)` query derived from [`DynamicQuery`] via the connection pool.
+pub async fn count<'p, Q>(pool: &Pool, query: &'p Q) -> ParsqlResult<i64>
+where
+    Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
+{
+    CrudOps::count(pool, query).await
+}
+
+/// Executes a `SELECT 1 ... LIMIT 1` existence check derived from [`DynamicQuery`] via the connection pool.
+pub async fn exists<'p, Q>(pool: &Pool, query: &'p Q) -> ParsqlResult<bool>
+where
+    Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
+{
+    CrudOps::exists(pool, query).await
+}
+
+/// Executes a static query via the connection pool and maps a single row with `to_model`.
+pub async fn select<'p, P, F, R>(pool: &Pool, params: &'p P, to_model: F) -> ParsqlResult<R>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    F: FnMut(&Row) -> ParsqlResult<R> + Send,
+    R: Send,
+{
+    CrudOps::select(pool, params, to_model).await
+}
+
+/// Executes a static query via the connection pool and maps all rows with `to_model`.
+pub async fn select_all<'p, P, F, R>(
+    pool: &Pool,
+    params: &'p P,
+    to_model: F,
+) -> ParsqlResult<Vec<R>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    F: FnMut(&Row) -> ParsqlResult<R> + Send,
+    R: Send,
+{
+    CrudOps::select_all(pool, params, to_model).await
 }

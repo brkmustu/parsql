@@ -134,3 +134,46 @@ directory = "custom_dir"
     assert_eq!(config.migrations.table_name, "parsql_migrations"); // default
     assert!(config.migrations.verify_checksums); // default
 }
+
+#[test]
+fn test_profiles_loading_and_apply() {
+    let temp_dir = TempDir::new().unwrap();
+    let config_path = temp_dir.path().join("profiles.toml");
+
+    let toml_content = r#"
+[migrations]
+directory = "migrations"
+table_name = "parsql_migrations"
+
+[database]
+url = "sqlite:default.db"
+
+[profiles.dev]
+database_url = "sqlite:dev.db"
+directory = "migrations_dev"
+table_name = "dev_migrations"
+verify_checksums = false
+
+[profiles.prod]
+database_url = "postgresql://user:pass@localhost/prod?sslmode=verify-full"
+allow_out_of_order = true
+"#;
+
+    fs::write(&config_path, toml_content).unwrap();
+
+    let mut config = load_config(config_path.to_str().unwrap()).unwrap();
+    assert_eq!(config.profile_names(), vec!["dev", "prod"]);
+    assert_eq!(config.database_url.as_deref(), Some("sqlite:default.db"));
+    assert!(config.active_profile.is_none());
+
+    config.apply_profile("dev").unwrap();
+    assert_eq!(config.active_profile.as_deref(), Some("dev"));
+    assert_eq!(config.database_url.as_deref(), Some("sqlite:dev.db"));
+    assert_eq!(config.migrations.directory, "migrations_dev");
+    assert_eq!(config.migrations.table_name, "dev_migrations");
+    assert!(!config.migrations.verify_checksums);
+
+    let missing_err = config.apply_profile("staging").unwrap_err().to_string();
+    assert!(missing_err.contains("staging"));
+    assert!(missing_err.contains("dev"));
+}

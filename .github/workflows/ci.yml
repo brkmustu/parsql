@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Check and Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check full workspace (feature unification)
+        run: cargo check --workspace --all-targets
+      - name: Test parsql-core
+        run: cargo test -p parsql-core --all-features
+      - name: Test parsql-macros
+        run: cargo test -p parsql-macros
+      - name: Test parsql-sqlite
+        run: cargo test -p parsql-sqlite
+      - name: Test parsql-postgres (unit)
+        run: cargo test -p parsql-postgres --lib
+      - name: Test parsql-tokio-postgres (unit)
+        run: cargo test -p parsql-tokio-postgres --lib
+      - name: Test parsql-deadpool-postgres (unit)
+        run: cargo test -p parsql-deadpool-postgres --lib
+      - name: Test parsql-scramdb
+        run: cargo test -p parsql-scramdb --all-features
+      - name: Test parsql-mcp
+        run: cargo test -p parsql-mcp --all-features
+      - name: Test parsql-migrations (sqlite)
+        run: cargo test -p parsql-migrations --features sqlite
+      - name: Test parsql-migrations (all-features lib)
+        run: cargo test -p parsql-migrations --all-features --lib
+      - name: Test parsql-cli
+        run: cargo test -p parsql-cli
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy workspace crates
+        run: cargo clippy -p parsql-core -p parsql-macros -p parsql-sqlite -p parsql-postgres -p parsql-tokio-postgres -p parsql-deadpool-postgres -p parsql-scramdb -p parsql-mcp -p parsql -p parsql-migrations -p parsql-cli --all-targets --all-features -- -D warnings
+
+  postgres-integration:
+    name: PostgreSQL Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: parsql_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/parsql_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run PostgreSQL migration integration tests
+        run: cargo test -p parsql-migrations --features postgres -- --ignored
