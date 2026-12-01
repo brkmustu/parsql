@@ -22,9 +22,11 @@ jobs:
       - name: Test parsql-core
         run: cargo test -p parsql-core --all-features
       - name: Test parsql-macros
-        run: cargo test -p parsql-macros
+        run: cargo test -p parsql-macros --all-features
       - name: Test parsql-sqlite
-        run: cargo test -p parsql-sqlite
+        run: cargo test -p parsql-sqlite --all-features
+      - name: Test parsql (root crate)
+        run: cargo test -p parsql --all-features
       - name: Test parsql-postgres (unit)
         run: cargo test -p parsql-postgres --lib
       - name: Test parsql-tokio-postgres (unit)

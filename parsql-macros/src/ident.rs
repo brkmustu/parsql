@@ -79,7 +79,6 @@ pub(crate) fn quote_table_ref(raw: &str) -> Result<String, String> {
 
 /// Extracts `(optional_schema, table_name)` from a `#[table("...")]` reference,
 /// stripping any trailing alias (`table alias` / `table AS alias`).
-#[cfg(feature = "schema-check")]
 pub(crate) fn extract_bare_table_name(raw: &str) -> Option<(Option<String>, String)> {
     let first = raw.split_whitespace().next()?.trim();
     if first.is_empty() {
@@ -115,6 +114,7 @@ pub(crate) struct FieldInfo {
     pub(crate) column: String,
     pub(crate) column_spec: ColumnSpec,
     pub(crate) is_version: bool,
+    pub(crate) is_scope: bool,
     pub(crate) ty: Type,
     pub(crate) is_option: bool,
     pub(crate) inner_option_ty: Option<Type>,
@@ -178,6 +178,7 @@ pub(crate) fn collect_field_infos(input: &DeriveInput) -> syn::Result<Vec<FieldI
         let inner_option_ty = extract_option_inner(&field.ty).cloned();
         let is_option = inner_option_ty.is_some();
         let is_version = has_version_attr(field)?;
+        let is_scope = has_scope_attr(field)?;
         if has_coalesce_attr(field)? {
             column_spec.is_coalesce = true;
         }
@@ -199,6 +200,7 @@ pub(crate) fn collect_field_infos(input: &DeriveInput) -> syn::Result<Vec<FieldI
             column,
             column_spec,
             is_version,
+            is_scope,
             ty: field.ty.clone(),
             is_option,
             inner_option_ty,
@@ -208,9 +210,9 @@ pub(crate) fn collect_field_infos(input: &DeriveInput) -> syn::Result<Vec<FieldI
     Ok(out)
 }
 
-fn has_flag_attr(field: &Field, attr_name: &str) -> syn::Result<bool> {
+pub(crate) fn has_struct_flag_attr(attrs: &[Attribute], attr_name: &str) -> syn::Result<bool> {
     let mut found = false;
-    for attr in &field.attrs {
+    for attr in attrs {
         if attr.path().is_ident(attr_name) {
             if !matches!(attr.meta, Meta::Path(_)) {
                 return Err(syn::Error::new_spanned(
@@ -230,12 +232,159 @@ fn has_flag_attr(field: &Field, attr_name: &str) -> syn::Result<bool> {
     Ok(found)
 }
 
+fn has_flag_attr(field: &Field, attr_name: &str) -> syn::Result<bool> {
+    has_struct_flag_attr(&field.attrs, attr_name)
+}
+
+/// Parses `#[select_columns]` (`Some(None)`) or `#[select_columns("alias")]` (`Some(Some(alias))`).
+pub(crate) fn parse_select_columns_attr(
+    attrs: &[Attribute],
+) -> syn::Result<Option<Option<String>>> {
+    let mut found: Option<Option<String>> = None;
+    for attr in attrs {
+        if attr.path().is_ident("select_columns") {
+            if found.is_some() {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "duplicate `#[select_columns]` attribute",
+                ));
+            }
+            match &attr.meta {
+                Meta::Path(_) => {
+                    found = Some(None);
+                }
+                Meta::List(_) => {
+                    let lit: LitStr = attr.parse_args()?;
+                    let alias = lit.value().trim().to_string();
+                    validate_simple_ident(&alias).map_err(|e| syn::Error::new(lit.span(), e))?;
+                    found = Some(Some(alias));
+                }
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "expected `#[select_columns]` or `#[select_columns(\"alias\")]`",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn has_version_attr(field: &Field) -> syn::Result<bool> {
     has_flag_attr(field, "version")
 }
 
 fn has_coalesce_attr(field: &Field) -> syn::Result<bool> {
     has_flag_attr(field, "coalesce")
+}
+
+fn has_scope_attr(field: &Field) -> syn::Result<bool> {
+    has_flag_attr(field, "scope")
+}
+
+/// Parses repeatable struct-level `#[scope("col1", "col2")]` attributes into `(column, Span)` pairs.
+pub(crate) fn parse_struct_scope_attrs(attrs: &[Attribute]) -> syn::Result<Vec<(String, Span)>> {
+    let mut scoped = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("scope") {
+            continue;
+        }
+        if !matches!(attr.meta, Meta::List(_)) {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "expected `#[scope(\"col1\", ...)]` on struct",
+            ));
+        }
+        let parser = Punctuated::<LitStr, Token![,]>::parse_terminated;
+        let lits = attr.parse_args_with(parser)?;
+        if lits.is_empty() {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "`#[scope(...)]` requires at least one column name",
+            ));
+        }
+        for lit in lits {
+            let col = lit.value().trim().to_string();
+            quote_qualified_ident(&col).map_err(|e| syn::Error::new(lit.span(), e))?;
+            scoped.push((col, lit.span()));
+        }
+    }
+    Ok(scoped)
+}
+
+/// Collects all scoped SQL column names from struct-level `#[scope("...")]` and field-level `#[scope]`.
+pub(crate) fn collect_scoped_columns(
+    attrs: &[Attribute],
+    fields: &[FieldInfo],
+) -> syn::Result<Vec<(String, Span)>> {
+    let mut cols = parse_struct_scope_attrs(attrs)?;
+    for field in fields {
+        if field.is_scope {
+            quote_qualified_ident(&field.column)
+                .map_err(|e| syn::Error::new(field.ident.span(), e))?;
+            cols.push((field.column.clone(), field.ident.span()));
+        }
+    }
+    Ok(cols)
+}
+
+pub(crate) fn parse_allow_unscoped_attr(attrs: &[Attribute]) -> syn::Result<bool> {
+    has_struct_flag_attr(attrs, "allow_unscoped")
+}
+
+/// Checks whether a parsed SQL identifier list references a required scoped column.
+pub(crate) fn clause_refs_match_column(refs: &[String], col: &str) -> bool {
+    if col.contains('.') {
+        refs.iter().any(|r| r.eq_ignore_ascii_case(col))
+    } else {
+        refs.iter().any(|r| {
+            r.eq_ignore_ascii_case(col)
+                || r.split('.')
+                    .next_back()
+                    .is_some_and(|bare| bare.eq_ignore_ascii_case(col))
+        })
+    }
+}
+
+/// Verifies that every scoped column in `scoped_cols` is referenced as a SQL column identifier
+/// in the tokenized/stripped `WHERE` clause (ignoring comments, string literals, and `:param` placeholders).
+pub(crate) fn validate_where_references_scoped_columns(
+    scoped_cols: &[(String, Span)],
+    tokenized_where_pg: Option<&str>,
+) -> syn::Result<()> {
+    validate_where_references_scoped_columns_in(
+        scoped_cols,
+        tokenized_where_pg,
+        "#[where_clause(...)]",
+    )
+}
+
+pub(crate) fn validate_where_references_scoped_columns_in(
+    scoped_cols: &[(String, Span)],
+    tokenized_where_pg: Option<&str>,
+    context_label: &str,
+) -> syn::Result<()> {
+    if scoped_cols.is_empty() {
+        return Ok(());
+    }
+    let Some(clause) = tokenized_where_pg else {
+        let (col, span) = &scoped_cols[0];
+        return Err(syn::Error::new(
+            *span,
+            format!("Scoped column '{col}' must be referenced in {context_label}"),
+        ));
+    };
+    let refs = crate::tokenizer::extract_clause_identifiers(clause);
+    for (col, span) in scoped_cols {
+        if !clause_refs_match_column(&refs, col) {
+            return Err(syn::Error::new(
+                *span,
+                format!("Scoped column '{col}' must be referenced in {context_label}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Parses `#[column("db_col")]` or structured

@@ -3,6 +3,7 @@ name = "parsql-deadpool-postgres"
 description = "Asynchronous PostgreSQL connection pool integration for parsql using deadpool-postgres."
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 categories.workspace = true
 keywords.workspace = true
 repository.workspace = true

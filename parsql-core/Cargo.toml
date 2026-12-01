@@ -3,6 +3,7 @@ name = "parsql-core"
 description = "Core dialect-aware traits, error types, and zero-overhead dynamic query primitives for parsql."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true

@@ -108,7 +108,7 @@ pub async fn create_anode_index(
     client
         .batch_execute(&sql)
         .await
-        .map_err(|e| ParsqlError::Database(e.to_string()))
+        .map_err(crate::client::map_pg_err)
 }
 
 /// Builder for similarity search queries using ScramDB's `<->` / `<#>` / `<=>` operators.
@@ -237,7 +237,7 @@ where
     let rows = client
         .query(&sql, &[&literal])
         .await
-        .map_err(|e| ParsqlError::Database(e.to_string()))?;
+        .map_err(crate::client::map_pg_err)?;
 
     rows.iter()
         .map(|row| R::from_row(row).map_err(Into::into))

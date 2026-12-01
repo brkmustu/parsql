@@ -13,9 +13,9 @@ use postgres::{
 
 use crate::crud_ops::{
     exec_count, exec_delete, exec_execute, exec_exists, exec_fetch_all, exec_fetch_exists,
-    exec_fetch_optional, exec_fetch_scalar, exec_fetch_scalar_opt, exec_filter, exec_insert,
-    exec_insert_many, exec_insert_returning, exec_select, exec_select_all, exec_update,
-    exec_update_returning_opt, map_pg_err,
+    exec_fetch_optional, exec_fetch_scalar, exec_fetch_scalar_opt, exec_fetch_scalars, exec_filter,
+    exec_insert, exec_insert_many, exec_insert_many_returning, exec_insert_returning, exec_select,
+    exec_select_all, exec_update, exec_update_returning_opt, map_pg_err,
 };
 use crate::traits::CrudOps;
 
@@ -40,6 +40,14 @@ impl CrudOps for Transaction<'_> {
         T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
     {
         exec_insert_many(self, entities)
+    }
+
+    fn insert_many_returning<'p, T, R>(&mut self, entities: &'p [T]) -> ParsqlResult<Vec<R>>
+    where
+        T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        R: FromRow<Row, Error = ParsqlError>,
+    {
+        exec_insert_many_returning(self, entities)
     }
 
     fn update<'p, T>(&mut self, entity: &'p T) -> ParsqlResult<u64>
@@ -127,6 +135,14 @@ impl CrudOps for Transaction<'_> {
         exec_fetch_scalar_opt(self, params)
     }
 
+    fn fetch_scalars<'p, P>(&mut self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P::Result: for<'a> FromSql<'a>,
+    {
+        exec_fetch_scalars(self, params)
+    }
+
     fn fetch_exists<'p, P>(&mut self, params: &'p P) -> ParsqlResult<bool>
     where
         P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
@@ -209,6 +225,18 @@ where
     T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
 {
     exec_insert_many(tx, entities)
+}
+
+/// Inserts multiple records with `RETURNING` within a transaction and decodes all returned rows.
+pub fn tx_insert_many_returning<'p, T, R>(
+    tx: &mut Transaction<'_>,
+    entities: &'p [T],
+) -> ParsqlResult<Vec<R>>
+where
+    T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    R: FromRow<Row, Error = ParsqlError>,
+{
+    exec_insert_many_returning(tx, entities)
 }
 
 /// Updates records within a transaction.
@@ -325,6 +353,18 @@ where
     P::Result: for<'a> FromSql<'a>,
 {
     exec_fetch_scalar_opt(tx, params)
+}
+
+/// Fetches the first column of all matching rows into `Vec<P::Result>` within a transaction.
+pub fn tx_fetch_scalars<'p, P>(
+    tx: &mut Transaction<'_>,
+    params: &'p P,
+) -> ParsqlResult<Vec<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    P::Result: for<'a> FromSql<'a>,
+{
+    exec_fetch_scalars(tx, params)
 }
 
 /// Returns `true` if a static query yields at least one row within a transaction.

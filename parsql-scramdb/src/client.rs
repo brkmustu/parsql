@@ -4,6 +4,14 @@ use crate::config::{normalize_scramdb_url, ScramDbConfig, ScramDbSslMode};
 use parsql_core::error::{ParsqlError, Result};
 use tokio_postgres::{Client, NoTls};
 
+pub(crate) fn map_pg_err(err: tokio_postgres::Error) -> ParsqlError {
+    if let Some(db) = err.as_db_error() {
+        ParsqlError::from_pg_sqlstate(db.code().code(), db.constraint(), err.to_string())
+    } else {
+        ParsqlError::Database(err.to_string())
+    }
+}
+
 #[cfg(feature = "tls")]
 fn build_rustls_connector() -> tokio_postgres_rustls::MakeRustlsConnect {
     let mut root_store = rustls::RootCertStore::empty();
@@ -20,7 +28,7 @@ fn build_rustls_connector() -> tokio_postgres_rustls::MakeRustlsConnect {
 async fn connect_no_tls(conn_str: &str) -> Result<Client> {
     let (client, connection) = tokio_postgres::connect(conn_str, NoTls)
         .await
-        .map_err(|e| ParsqlError::Database(e.to_string()))?;
+        .map_err(map_pg_err)?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -32,7 +40,7 @@ async fn connect_tls(conn_str: &str) -> Result<Client> {
     let tls = build_rustls_connector();
     let (client, connection) = tokio_postgres::connect(conn_str, tls)
         .await
-        .map_err(|e| ParsqlError::Database(e.to_string()))?;
+        .map_err(map_pg_err)?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -123,7 +131,7 @@ pub async fn ensure_database_with_maintenance_db(
             &[&target],
         )
         .await
-        .map_err(|e| ParsqlError::Database(e.to_string()))?;
+        .map_err(map_pg_err)?;
     let exists: bool = row.get(0);
     if exists {
         return Ok(false);
@@ -132,7 +140,7 @@ pub async fn ensure_database_with_maintenance_db(
     client
         .batch_execute(&create_sql)
         .await
-        .map_err(|e| ParsqlError::Database(e.to_string()))?;
+        .map_err(map_pg_err)?;
     Ok(true)
 }
 

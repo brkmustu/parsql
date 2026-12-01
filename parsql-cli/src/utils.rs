@@ -75,7 +75,7 @@ impl Progress {
     pub fn new(message: &str) -> Self {
         print!("{} {}... ", "⟳".cyan().bold(), message);
         use std::io::{self, Write};
-        io::stdout().flush().unwrap();
+        let _ = io::stdout().flush();
         
         Self {
             message: message.to_string(),

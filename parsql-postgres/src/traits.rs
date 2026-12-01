@@ -30,6 +30,15 @@ pub trait CrudOps {
     where
         T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p>;
 
+    /// Inserts multiple records in chunked multi-row `INSERT ... RETURNING` batches and decodes
+    /// all returned rows.
+    ///
+    /// Requires `#[returning("...")]` on `T`'s `#[derive(Insertable)]`.
+    fn insert_many_returning<'p, T, R>(&mut self, entities: &'p [T]) -> ParsqlResult<Vec<R>>
+    where
+        T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        R: FromRow<Row, Error = ParsqlError>;
+
     /// Updates records and returns the number of affected rows.
     fn update<'p, T>(&mut self, entity: &'p T) -> ParsqlResult<u64>
     where
@@ -104,6 +113,12 @@ pub trait CrudOps {
 
     /// Executes a static query and decodes an optional scalar (`Ok(None)` if no row matched).
     fn fetch_scalar_opt<'p, P>(&mut self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P::Result: for<'a> FromSql<'a>;
+
+    /// Executes a static query and decodes the first column of all matching rows into `Vec<P::Result>`.
+    fn fetch_scalars<'p, P>(&mut self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
     where
         P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
         P::Result: for<'a> FromSql<'a>;

@@ -2,12 +2,19 @@
 
 use crate::config::Config;
 use crate::utils;
-use crate::MigrateCommands;
+use crate::{
+    lint_severity_str, normalize_path_str, JsonDiagnostic, JsonReport, MigrateCommands,
+    OutputFormat,
+};
 use anyhow::{Context, Result};
 use colored::Colorize;
 use parsql_migrations::{
-    DatabaseKind, LintDialect, LintSeverity, MigrationEngine, MigrationFormat,
+    lint_migration, lint_sql, DatabaseKind, LintDialect, LintReport, LintSeverity, MigrationEngine,
+    MigrationFormat,
 };
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
 
 /// Executes a `parsql migrate` subcommand using the unified [`MigrationEngine`].
 pub fn handle_command(
@@ -68,8 +75,16 @@ pub fn handle_command(
         MigrateCommands::Validate {
             check_gaps,
             verify_checksums,
+            format,
             ..
-        } => validate_migrations(&engine, database_url, check_gaps, verify_checksums, verbose),
+        } => validate_migrations(
+            &engine,
+            database_url,
+            check_gaps,
+            verify_checksums,
+            verbose,
+            format,
+        ),
 
         MigrateCommands::List {
             pending, applied, ..
@@ -78,9 +93,19 @@ pub fn handle_command(
         MigrateCommands::Lint {
             dialect,
             since,
+            file,
             strict,
+            format,
             ..
-        } => lint_migrations(&engine, database_url, dialect.as_deref(), since, strict),
+        } => lint_migrations(
+            &engine,
+            database_url,
+            dialect.as_deref(),
+            since,
+            file.as_deref(),
+            strict,
+            format,
+        ),
 
         MigrateCommands::AdoptSqlx {
             database_url: cmd_url,
@@ -391,8 +416,19 @@ fn validate_migrations(
     check_gaps: bool,
     verify_checksums: bool,
     verbose: bool,
+    format: OutputFormat,
 ) -> Result<()> {
     let db_opt = (!database_url.is_empty()).then_some(database_url);
+
+    if format == OutputFormat::Json {
+        let report = build_validate_json_report(engine, db_opt, check_gaps, verify_checksums)?;
+        println!("{}", serde_json::to_string(&report)?);
+        if !report.ok {
+            anyhow::bail!("Migration validation failed");
+        }
+        return Ok(());
+    }
+
     let summary = engine
         .validate(db_opt, check_gaps, verify_checksums)
         .context("Failed to validate migrations")?;
@@ -438,6 +474,97 @@ fn validate_migrations(
 
     utils::print_success("All migrations are valid");
     Ok(())
+}
+
+/// Builds the machine-readable JSON report for `parsql migrate validate --format json`.
+pub fn build_validate_json_report(
+    engine: &MigrationEngine,
+    database_url: Option<&str>,
+    check_gaps: bool,
+    verify_checksums: bool,
+) -> Result<JsonReport> {
+    let summary = match engine.validate(database_url, check_gaps, verify_checksums) {
+        Ok(s) => s,
+        Err(err) => {
+            return Ok(JsonReport::new(
+                "migrate validate",
+                false,
+                vec![JsonDiagnostic {
+                    code: "MIG_VALIDATE".to_string(),
+                    severity: "error",
+                    file: None,
+                    line: None,
+                    message: err.to_string(),
+                }],
+            ));
+        }
+    };
+
+    let mut diagnostics = Vec::new();
+    let migrations = engine.load_migrations().unwrap_or_default();
+    let path_by_version: HashMap<i64, String> = migrations
+        .iter()
+        .map(|m| (m.version, normalize_path_str(&m.up_path)))
+        .collect();
+
+    for gap in &summary.gaps {
+        diagnostics.push(JsonDiagnostic {
+            code: "MIG_GAP".to_string(),
+            severity: "warning",
+            file: None,
+            line: None,
+            message: format!(
+                "Non-contiguous version gap between {} and {}",
+                gap.previous_version, gap.next_version
+            ),
+        });
+    }
+
+    for ver in &summary.checksum_mismatches {
+        diagnostics.push(JsonDiagnostic {
+            code: "MIG_CHECKSUM".to_string(),
+            severity: "error",
+            file: path_by_version.get(ver).cloned(),
+            line: None,
+            message: format!("Checksum mismatch detected for migration {ver}"),
+        });
+    }
+
+    let dialect = if database_url.is_some_and(|u| u.starts_with("scramdb://")) {
+        LintDialect::ScramDb
+    } else {
+        database_url
+            .and_then(|u| DatabaseKind::from_url(u).ok())
+            .map_or(LintDialect::Generic, DatabaseKind::as_lint_dialect)
+    };
+    if migrations.is_empty() {
+        for issue in &summary.lint_report.issues {
+            diagnostics.push(JsonDiagnostic {
+                code: issue.rule_id.clone(),
+                severity: lint_severity_str(issue.severity),
+                file: None,
+                line: Some(issue.line),
+                message: issue.message.clone(),
+            });
+        }
+    } else {
+        for mig in &migrations {
+            let file_path = normalize_path_str(&mig.up_path);
+            let rep = lint_migration(mig, dialect);
+            for issue in rep.issues {
+                diagnostics.push(JsonDiagnostic {
+                    code: issue.rule_id,
+                    severity: lint_severity_str(issue.severity),
+                    file: Some(file_path.clone()),
+                    line: Some(issue.line),
+                    message: issue.message,
+                });
+            }
+        }
+    }
+
+    let ok = summary.checksum_mismatches.is_empty();
+    Ok(JsonReport::new("migrate validate", ok, diagnostics))
 }
 
 fn list_migrations(
@@ -521,17 +648,128 @@ fn adopt_sqlx_migrations(
     Ok(())
 }
 
+struct LintTargetReport {
+    label: String,
+    file_path: String,
+    report: LintReport,
+}
+
+fn collect_lint_targets(
+    engine: &MigrationEngine,
+    resolved: LintDialect,
+    since: Option<i64>,
+    file: Option<&str>,
+) -> Result<Vec<LintTargetReport>> {
+    if let Some(path_str) = file {
+        let path = Path::new(path_str);
+        let sql = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read SQL file '{path_str}'"))?;
+        let mut report = lint_sql(&sql, resolved);
+        if path_str.to_ascii_lowercase().ends_with(".down.sql") {
+            let mut filtered = LintReport::new();
+            for issue in report.issues.drain(..) {
+                if issue.rule_id != "DDL001" {
+                    filtered.push(issue);
+                }
+            }
+            report = filtered;
+        }
+        let normalized = normalize_path_str(path);
+        return Ok(vec![LintTargetReport {
+            label: normalized.clone(),
+            file_path: normalized,
+            report,
+        }]);
+    }
+
+    let results = engine
+        .lint_since(resolved, since)
+        .context("Failed to lint migrations")?;
+    Ok(results
+        .into_iter()
+        .map(|(mig, report)| LintTargetReport {
+            label: format!("{} - {}", mig.version, mig.name),
+            file_path: normalize_path_str(&mig.up_path),
+            report,
+        })
+        .collect())
+}
+
+/// Builds the machine-readable JSON report for `parsql migrate lint --format json`.
+pub fn build_lint_json_report(
+    engine: &MigrationEngine,
+    database_url: &str,
+    dialect: Option<&str>,
+    since: Option<i64>,
+    file: Option<&str>,
+    strict: bool,
+) -> Result<(JsonReport, usize)> {
+    let lint_input_error = |err: anyhow::Error| {
+        (
+            JsonReport::new(
+                "migrate lint",
+                false,
+                vec![JsonDiagnostic {
+                    code: "LINT_INPUT_ERROR".to_string(),
+                    severity: "error",
+                    file: file.map(str::to_string),
+                    line: None,
+                    message: err.to_string(),
+                }],
+            ),
+            1,
+        )
+    };
+
+    let resolved = match resolve_lint_dialect(dialect, database_url) {
+        Ok(d) => d,
+        Err(err) => return Ok(lint_input_error(err)),
+    };
+    let targets = match collect_lint_targets(engine, resolved, since, file) {
+        Ok(t) => t,
+        Err(err) => return Ok(lint_input_error(err)),
+    };
+
+    let mut total_errors = 0usize;
+    let mut diagnostics = Vec::new();
+    for target in targets {
+        total_errors += target.report.error_count;
+        for issue in target.report.issues {
+            diagnostics.push(JsonDiagnostic {
+                code: issue.rule_id,
+                severity: lint_severity_str(issue.severity),
+                file: Some(target.file_path.clone()),
+                line: Some(issue.line),
+                message: issue.message,
+            });
+        }
+    }
+
+    let ok = !(strict && total_errors > 0);
+    Ok((JsonReport::new("migrate lint", ok, diagnostics), total_errors))
+}
+
 fn lint_migrations(
     engine: &MigrationEngine,
     database_url: &str,
     dialect: Option<&str>,
     since: Option<i64>,
+    file: Option<&str>,
     strict: bool,
+    format: OutputFormat,
 ) -> Result<()> {
+    if format == OutputFormat::Json {
+        let (json_report, total_errors) =
+            build_lint_json_report(engine, database_url, dialect, since, file, strict)?;
+        println!("{}", serde_json::to_string(&json_report)?);
+        if !json_report.ok {
+            anyhow::bail!("Strict DDL lint failed with {total_errors} error(s)");
+        }
+        return Ok(());
+    }
+
     let resolved = resolve_lint_dialect(dialect, database_url)?;
-    let results = engine
-        .lint_since(resolved, since)
-        .context("Failed to lint migrations")?;
+    let results = collect_lint_targets(engine, resolved, since, file)?;
 
     let mut total_errors = 0usize;
     let mut total_warnings = 0usize;
@@ -540,25 +778,25 @@ fn lint_migrations(
     println!("\n{} (dialect: {:?})", "DDL Lint Report:".bold(), resolved);
     println!("{}", "=".repeat(72));
 
-    for (mig, report) in &results {
+    for target in &results {
+        let report = &target.report;
         total_errors += report.error_count;
         total_warnings += report.warning_count;
         total_infos += report.info_count;
 
         if report.issues.is_empty() {
-            println!("{} {} - {} [OK]", "✓".green(), mig.version, mig.name);
+            println!("{} {} [OK]", "✓".green(), target.label);
             continue;
         }
 
         println!(
-            "{} {} - {} ({}E / {}W / {}I)",
+            "{} {} ({}E / {}W / {}I)",
             if report.error_count > 0 {
                 "✗".red()
             } else {
                 "⚠".yellow()
             },
-            mig.version,
-            mig.name,
+            target.label,
             report.error_count,
             report.warning_count,
             report.info_count

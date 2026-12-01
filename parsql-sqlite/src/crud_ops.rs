@@ -3,7 +3,7 @@
 
 use parsql_core::dialect::Sqlite;
 use parsql_core::error::{DbErrorKind, ParsqlError, ParsqlResult};
-use parsql_core::query::build_insert_many_sql;
+use parsql_core::query::{build_insert_many_returning_sql, build_insert_many_sql};
 use parsql_core::trace_sql;
 use parsql_core::traits::{
     DynamicQuery, FromRow, ParamBatch, SqlCommand, SqlInsert, SqlParams, SqlQuery, UpdateParams,
@@ -78,6 +78,14 @@ impl CrudOps for Connection {
         T: SqlInsert<Sqlite> + SqlParams<dyn ToSql + 'p>,
     {
         insert_many(self, entities)
+    }
+
+    fn insert_many_returning<'p, T, R>(&self, entities: &'p [T]) -> ParsqlResult<Vec<R>>
+    where
+        T: SqlInsert<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        R: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+    {
+        insert_many_returning(self, entities)
     }
 
     fn update<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
@@ -163,6 +171,14 @@ impl CrudOps for Connection {
         P::Result: FromSql,
     {
         fetch_scalar_opt(self, params)
+    }
+
+    fn fetch_scalars<'p, P>(&self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: FromSql,
+    {
+        fetch_scalars(self, params)
     }
 
     fn fetch_exists<'p, P>(&self, params: &'p P) -> ParsqlResult<bool>
@@ -265,6 +281,20 @@ where
     }
 }
 
+fn collect_batch_params<'p, T>(
+    chunk: &'p [T],
+    col_count: usize,
+) -> ParsqlResult<ParamBatch<'p, dyn ToSql + 'p>>
+where
+    T: SqlParams<dyn ToSql + 'p>,
+{
+    let mut params = ParamBatch::with_capacity(chunk.len() * col_count);
+    for entity in chunk {
+        entity.write_params(&mut params)?;
+    }
+    Ok(params)
+}
+
 /// Inserts multiple records in chunked multi-row `INSERT` batches.
 pub fn insert_many<'p, T>(conn: &Connection, entities: &'p [T]) -> ParsqlResult<u64>
 where
@@ -290,10 +320,7 @@ where
         )?;
         trace_sql!(&sql, dialect = "sqlite", batch_rows = chunk.len());
 
-        let mut params = ParamBatch::with_capacity(chunk.len() * col_count);
-        for entity in chunk {
-            entity.write_params(&mut params)?;
-        }
+        let params = collect_batch_params(chunk, col_count)?;
         let refs = params.as_refs();
 
         let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
@@ -302,6 +329,52 @@ where
     }
 
     Ok(total_affected)
+}
+
+/// Inserts multiple records in chunked multi-row `INSERT ... RETURNING` batches and decodes all
+/// returned rows.
+///
+/// Requires `#[returning("...")]` on `T`'s `#[derive(Insertable)]`.
+pub fn insert_many_returning<'p, T, R>(conn: &Connection, entities: &'p [T]) -> ParsqlResult<Vec<R>>
+where
+    T: SqlInsert<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    R: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+{
+    let returning_sql = T::RETURNING_SQL.ok_or_else(|| {
+        ParsqlError::InvalidQuery(
+            "insert_many_returning requires #[returning(\"...\")] on #[derive(Insertable)]"
+                .to_string(),
+        )
+    })?;
+    if entities.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let col_count = T::COLUMNS.len().max(1);
+    let chunk_size = (SQLITE_MAX_BATCH_PARAMS / col_count).max(1);
+    let mut results = Vec::with_capacity(entities.len());
+
+    for chunk in entities.chunks(chunk_size) {
+        let sql = build_insert_many_returning_sql::<Sqlite>(
+            T::TABLE_SQL,
+            T::COLUMNS,
+            chunk.len(),
+            T::ON_CONFLICT_SQL,
+            returning_sql,
+        )?;
+        trace_sql!(&sql, dialect = "sqlite", batch_rows = chunk.len());
+
+        let params = collect_batch_params(chunk, col_count)?;
+        let refs = params.as_refs();
+
+        let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+        let mut rows = stmt.query(refs.as_slice()).map_err(map_sqlite_err)?;
+        while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+            results.push(R::from_row(row)?);
+        }
+    }
+
+    Ok(results)
 }
 
 /// Updates records and returns the number of affected rows.
@@ -454,6 +527,25 @@ where
     } else {
         Ok(None)
     }
+}
+
+/// Executes a static query and decodes the first column of all matching rows into `Vec<P::Result>`.
+pub fn fetch_scalars<'p, P>(conn: &Connection, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+where
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    P::Result: FromSql,
+{
+    let sql = P::SQL;
+    trace_sql!(sql, dialect = "sqlite");
+    let query_params = params.params()?;
+    let refs = query_params.as_refs();
+    let mut stmt = conn.prepare_cached(sql).map_err(map_sqlite_err)?;
+    let mut rows = stmt.query(refs.as_slice()).map_err(map_sqlite_err)?;
+    let mut results = Vec::new();
+    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+        results.push(decode_first_col(row)?);
+    }
+    Ok(results)
 }
 
 /// Executes a static query and returns `true` if at least one row matched.

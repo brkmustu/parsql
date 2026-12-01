@@ -3,6 +3,7 @@ name = "parsql-mcp"
 description = "Read-only-by-default stdio Model Context Protocol (MCP) server for parsql schemas, migrations, DDL linting, query plans, and Rust code generation."
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 categories.workspace = true
 keywords.workspace = true
 repository.workspace = true
@@ -11,7 +12,7 @@ license.workspace = true
 
 [dependencies]
 parsql-core = { workspace = true }
-parsql-migrations = { path = "../parsql-migrations", version = "0.6.0", default-features = false }
+parsql-migrations = { path = "../parsql-migrations", version = "0.6.1", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 anyhow = "1.0"

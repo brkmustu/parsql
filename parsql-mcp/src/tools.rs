@@ -40,7 +40,7 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "sql": { "type": "string", "description": "Optional raw SQL string to lint instead of scanning migrations_dir" },
-                    "dialect": { "type": "string", "enum": ["postgres", "sqlite", "generic"], "description": "Target SQL dialect" }
+                    "dialect": { "type": "string", "enum": ["postgres", "scramdb", "sqlite", "generic"], "description": "Target SQL dialect" }
                 }
             }
         },
@@ -53,7 +53,7 @@ pub fn tool_definitions() -> Value {
                     "name": { "type": "string", "description": "Migration name (e.g. create_users_table)" },
                     "up_sql": { "type": "string", "description": "Optional SQL body for the UP migration" },
                     "down_sql": { "type": "string", "description": "Optional SQL body for the DOWN rollback migration" },
-                    "dialect": { "type": "string", "enum": ["postgres", "sqlite", "generic"] }
+                    "dialect": { "type": "string", "enum": ["postgres", "scramdb", "sqlite", "generic"] }
                 },
                 "required": ["name"]
             }
@@ -83,7 +83,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "generate_parsql_code",
-            "description": "Generate idiomatic parsql v0.6.0 Rust structs (FromRow, Insertable, Queryable, Updateable, Deletable, Filterable) from a live table schema.",
+            "description": "Generate idiomatic parsql Rust structs (FromRow, Insertable, Queryable, Updateable, Deletable, Filterable) from a live table schema.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -119,11 +119,22 @@ pub fn call_tool(cfg: &McpServerConfig, name: &str, args: &Value) -> (Value, boo
 }
 
 fn resolve_db_url(cfg: &McpServerConfig, args: &Value) -> anyhow::Result<String> {
-    args.get("database_url")
+    if let Some(override_url) = args
+        .get("database_url")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(ToString::to_string)
-        .or_else(|| cfg.database_url.clone())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !cfg.allow_url_override {
+            anyhow::bail!(
+                "Per-call database_url override is disabled; restart MCP server with --allow-url-override to permit it"
+            );
+        }
+        return Ok(override_url.to_string());
+    }
+
+    cfg.database_url
+        .clone()
         .ok_or_else(|| anyhow::anyhow!("No database_url configured or provided"))
 }
 
@@ -291,10 +302,33 @@ fn dispatch_tool(cfg: &McpServerConfig, name: &str, args: &Value) -> anyhow::Res
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow::anyhow!("Missing required parameter 'sql'"))?;
             let analyze = args.get("analyze").and_then(Value::as_bool).unwrap_or(false);
+            if analyze && !cfg.allow_analyze {
+                anyhow::bail!(
+                    "EXPLAIN ANALYZE is disabled; restart MCP server with --allow-analyze to permit it"
+                );
+            }
             let db_url = resolve_db_url(cfg, args)?;
             explain_query(&db_url, sql, analyze)
         }
 
         other => anyhow::bail!("Unknown MCP tool '{other}'"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_definitions_have_no_stale_version_string() {
+        let defs = tool_definitions();
+        let gen_tool = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "generate_parsql_code")
+            .unwrap();
+        let desc = gen_tool["description"].as_str().unwrap();
+        assert!(!desc.contains("v0.6.0"), "unexpected stale version in: {desc}");
     }
 }

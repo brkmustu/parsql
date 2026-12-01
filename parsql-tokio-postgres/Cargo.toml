@@ -3,6 +3,7 @@ name = "parsql-tokio-postgres"
 description = "Asynchronous PostgreSQL integration for parsql using tokio-postgres."
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 categories.workspace = true
 keywords.workspace = true
 repository.workspace = true

@@ -5,10 +5,13 @@ use quote::quote;
 use syn::{parse_macro_input, DeriveInput};
 
 use crate::ident::{
-    collect_field_infos, generate_returning_sql_query_impls, get_multi_lit_str_attrs,
-    get_required_lit_str_attr, get_single_lit_str_attr, parse_returning_and_result, quote_ident,
+    collect_field_infos, collect_scoped_columns, generate_returning_sql_query_impls,
+    get_multi_lit_str_attrs, get_required_lit_str_attr, get_single_lit_str_attr,
+    has_struct_flag_attr, parse_allow_unscoped_attr, parse_returning_and_result, quote_ident,
     quote_table_ref, resolve_update_fields, validate_simple_ident,
+    validate_where_references_scoped_columns,
 };
+use crate::scope_policy::{resolve_derive_policy_columns, validate_derive_policy_where};
 use crate::tokenizer::{tokenize_clause, ParamRegistry};
 
 pub(crate) fn derive_updateable_impl(input: TokenStream) -> TokenStream {
@@ -97,7 +100,7 @@ fn extract_update_expr_lhs_columns(expr: &str) -> Vec<String> {
     cols
 }
 
-fn expand_updateable(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
+pub(crate) fn expand_updateable(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let struct_name = &input.ident;
     let struct_span = struct_name.span();
     let fields = collect_field_infos(input)?;
@@ -155,15 +158,24 @@ fn expand_updateable(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
     let update_col_names: Vec<String> = update_items.iter().map(|(c, _)| c.clone()).collect();
     let where_clause = get_single_lit_str_attr(&input.attrs, "where_clause")?;
-    let schema_tracker = crate::schema_check::validate_updateable(
-        &table_raw,
-        &update_col_names,
-        &update_expr_cols,
-        where_clause.as_ref().map(|(s, _)| s.as_str()),
-        &returning_cols,
-        &fields,
-        table_span,
-    )?;
+    let allow_full_table = has_struct_flag_attr(&input.attrs, "allow_full_table")?;
+    let allow_unscoped = parse_allow_unscoped_attr(&input.attrs)?;
+    let scoped_cols = collect_scoped_columns(&input.attrs, &fields)?;
+    let (policy_scoped_cols, policy_tracker) =
+        resolve_derive_policy_columns(&table_raw, allow_unscoped, &scoped_cols, table_span)?;
+    let mut all_scoped_for_schema = scoped_cols.clone();
+    all_scoped_for_schema.extend(policy_scoped_cols.iter().cloned());
+
+    let schema_tracker = crate::schema_check::validate_updateable(&crate::schema_check::UpdateableCheck {
+        table_raw: &table_raw,
+        update_cols: &update_col_names,
+        update_expr_cols: &update_expr_cols,
+        where_clause: where_clause.as_ref().map(|(s, _)| s.as_str()),
+        returning_cols: &returning_cols,
+        scoped_cols: &all_scoped_for_schema,
+        fields: &fields,
+        span: table_span,
+    })?;
     let tokenized_where = if let Some((clause, span)) = where_clause {
         let trimmed = clause.trim();
         if trimmed.is_empty() {
@@ -175,10 +187,27 @@ fn expand_updateable(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         None
     };
 
+    validate_where_references_scoped_columns(
+        &scoped_cols,
+        tokenized_where.as_ref().map(|w| w.postgres.as_str()),
+    )?;
+    validate_derive_policy_where(
+        &table_raw,
+        &policy_scoped_cols,
+        tokenized_where.as_ref().map(|w| w.postgres.as_str()),
+    )?;
+
     let version_pos = version_field.map(|vf| {
         let existing_len = update_items.len() + registry.params().len();
         (vf, existing_len + 1)
     });
+
+    if tokenized_where.is_none() && version_pos.is_none() && !allow_full_table {
+        return Err(syn::Error::new(
+            struct_span,
+            "Updateable requires #[where_clause(\"...\")] or #[version] to prevent accidental full-table updates; add #[allow_full_table] if intentional",
+        ));
+    }
 
     let mut pg_sql = format!("UPDATE {table_sql} SET ");
     let mut sq_sql = format!("UPDATE {table_sql} SET ");
@@ -221,23 +250,34 @@ fn expand_updateable(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         let _ = write!(sq_sql, "{quoted_ver} = {quoted_ver} + 1");
     }
 
-    let mut has_where = false;
-    if let Some(w) = tokenized_where {
-        pg_sql.push_str(" WHERE ");
-        pg_sql.push_str(&w.postgres);
-        sq_sql.push_str(" WHERE ");
-        sq_sql.push_str(&w.sqlite);
-        has_where = true;
-    }
-    if let Some((vf, pos)) = version_pos {
-        let quoted_ver = quote_ident(&vf.column).map_err(|e| syn::Error::new(vf.ident.span(), e))?;
-        if has_where {
-            let _ = write!(pg_sql, " AND {quoted_ver} = ${pos}");
-            let _ = write!(sq_sql, " AND {quoted_ver} = ?{pos}");
-        } else {
+    match (tokenized_where, version_pos) {
+        (Some(w), Some((vf, pos))) => {
+            let quoted_ver =
+                quote_ident(&vf.column).map_err(|e| syn::Error::new(vf.ident.span(), e))?;
+            let _ = write!(
+                pg_sql,
+                " WHERE ({}) AND {quoted_ver} = ${pos}",
+                w.postgres
+            );
+            let _ = write!(
+                sq_sql,
+                " WHERE ({}) AND {quoted_ver} = ?{pos}",
+                w.sqlite
+            );
+        }
+        (Some(w), None) => {
+            pg_sql.push_str(" WHERE ");
+            pg_sql.push_str(&w.postgres);
+            sq_sql.push_str(" WHERE ");
+            sq_sql.push_str(&w.sqlite);
+        }
+        (None, Some((vf, pos))) => {
+            let quoted_ver =
+                quote_ident(&vf.column).map_err(|e| syn::Error::new(vf.ident.span(), e))?;
             let _ = write!(pg_sql, " WHERE {quoted_ver} = ${pos}");
             let _ = write!(sq_sql, " WHERE {quoted_ver} = ?{pos}");
         }
+        (None, None) => {}
     }
 
     if let Some(ref returning) = returning_sql {
@@ -260,6 +300,7 @@ fn expand_updateable(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
     Ok(quote! {
         #schema_tracker
+        #policy_tracker
         impl #impl_generics #core_path::traits::SqlCommand<#core_path::dialect::Postgres> for #struct_name #ty_generics #where_generics {
             const SQL: &'static str = #pg_sql;
         }
@@ -388,5 +429,154 @@ mod tests {
             vec!["a", "b"]
         );
         assert!(extract_update_expr_lhs_columns("(a, b) = (1, 2)").is_empty());
+    }
+
+    #[test]
+    fn updateable_without_where_or_version_is_rejected() {
+        let input: DeriveInput = parse_quote! {
+            #[table("users")]
+            #[update("active")]
+            struct UnsafeUpdateAll {
+                active: bool,
+            }
+        };
+        let err = expand_updateable(&input).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Updateable requires #[where_clause(\"...\")] or #[version] to prevent accidental full-table updates; add #[allow_full_table] if intentional"),
+            "got: {err}"
+        );
+
+        let empty_where: DeriveInput = parse_quote! {
+            #[table("users")]
+            #[update("active")]
+            #[where_clause("  ")]
+            struct EmptyWhereUpdate {
+                active: bool,
+            }
+        };
+        assert!(expand_updateable(&empty_where).is_err());
+    }
+
+    #[test]
+    fn updateable_with_allow_full_table_or_version_only_expands() {
+        let full: DeriveInput = parse_quote! {
+            #[table("users")]
+            #[update("active")]
+            #[allow_full_table]
+            struct DeactivateAll {
+                active: bool,
+            }
+        };
+        let full_code = expand_updateable(&full)
+            .expect("Updateable with #[allow_full_table] should expand")
+            .to_string();
+        assert!(full_code.contains("UPDATE \\\"users\\\" SET \\\"active\\\" = $1"), "got: {full_code}");
+
+        let ver_only: DeriveInput = parse_quote! {
+            #[table("users")]
+            #[update("active")]
+            struct VersionOnlyUpdate {
+                active: bool,
+                #[version]
+                version: i64,
+            }
+        };
+        let ver_code = expand_updateable(&ver_only)
+            .expect("Updateable with #[version] and no where_clause should expand")
+            .to_string();
+        assert!(
+            ver_code.contains("WHERE \\\"version\\\" = $2"),
+            "got: {ver_code}"
+        );
+    }
+
+    #[test]
+    fn updateable_version_parenthesizes_where_clause_with_or() {
+        let input: DeriveInput = parse_quote! {
+            #[table("users")]
+            #[update("email")]
+            #[where_clause("id = :id OR legacy_id = :id")]
+            struct OptimisticOrUpdate<'a> {
+                id: i64,
+                email: &'a str,
+                #[version]
+                version: i64,
+            }
+        };
+        let code = expand_updateable(&input)
+            .expect("Updateable with OR where_clause + #[version] should expand")
+            .to_string();
+        assert!(
+            code.contains("WHERE (id = $2 OR legacy_id = $2) AND \\\"version\\\" = $3"),
+            "got: {code}"
+        );
+        assert!(
+            code.contains("WHERE (id = ?2 OR legacy_id = ?2) AND \\\"version\\\" = ?3"),
+            "got: {code}"
+        );
+    }
+
+    #[test]
+    fn updateable_scope_valid_and_rejected() {
+        let valid: DeriveInput = parse_quote! {
+            #[table("items")]
+            #[scope("tenant_id")]
+            #[update("title")]
+            #[where_clause("id = :id AND \"tenant_id\" = :tenant_id")]
+            struct ScopedUpdate {
+                id: i64,
+                tenant_id: i64,
+                title: String,
+            }
+        };
+        assert!(expand_updateable(&valid).is_ok());
+
+        let valid_field: DeriveInput = parse_quote! {
+            #[table("items")]
+            #[update("title")]
+            #[where_clause("id = :id AND org_id = :org")]
+            struct FieldScopedUpdate {
+                id: i64,
+                #[scope]
+                #[column("org_id")]
+                org: i64,
+                title: String,
+            }
+        };
+        assert!(expand_updateable(&valid_field).is_ok());
+
+        let version_without_where: DeriveInput = parse_quote! {
+            #[table("items")]
+            #[scope("tenant_id")]
+            #[update("title")]
+            struct VersionWithoutWhereScope {
+                title: String,
+                #[version]
+                version: i64,
+            }
+        };
+        let err = expand_updateable(&version_without_where).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Scoped column 'tenant_id' must be referenced in #[where_clause(...)]"
+        );
+
+        let string_literal_bypass: DeriveInput = parse_quote! {
+            #[table("items")]
+            #[update("title")]
+            #[where_clause("id = :id AND title != 'tenant_id'")]
+            struct StringLiteralScope {
+                id: i64,
+                #[scope]
+                tenant_id: i64,
+                title: String,
+            }
+        };
+        let err = expand_updateable(&string_literal_bypass).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Scoped column 'tenant_id' must be referenced in #[where_clause(...)]"
+        );
     }
 }

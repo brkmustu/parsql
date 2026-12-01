@@ -1,10 +1,10 @@
 // `'p` is required in `where T: SqlParams<dyn ToSql + Sync + 'p>` so borrowed `<'a>` entities compile.
 #![allow(clippy::needless_lifetimes)]
 
-use deadpool_postgres::{GenericClient, Pool, PoolError};
+use deadpool_postgres::{Client as PoolClient, GenericClient, Pool, PoolError};
 use parsql_core::dialect::Postgres;
 use parsql_core::error::{ParsqlError, ParsqlResult};
-use parsql_core::query::build_insert_many_sql;
+use parsql_core::query::{build_insert_many_returning_sql, build_insert_many_sql};
 use parsql_core::trace_sql;
 use parsql_core::traits::{
     DynamicQuery, FromRow, ParamBatch, SqlCommand, SqlInsert, SqlParams, SqlQuery, UpdateParams,
@@ -84,6 +84,20 @@ where
     decode_first_col(&row)
 }
 
+fn collect_pg_batch_params<'p, T>(
+    chunk: &'p [T],
+    col_count: usize,
+) -> ParsqlResult<ParamBatch<'p, dyn ToSql + Sync + 'p>>
+where
+    T: SqlParams<dyn ToSql + Sync + 'p>,
+{
+    let mut params = ParamBatch::with_capacity(chunk.len() * col_count);
+    for entity in chunk {
+        entity.write_params(&mut params)?;
+    }
+    Ok(params)
+}
+
 pub(crate) async fn client_insert_many<'p, C: GenericClient + Sync, T>(
     client: &C,
     entities: &'p [T],
@@ -111,10 +125,7 @@ where
         )?;
         trace_sql!(&sql, dialect = "postgres", batch_rows = chunk.len());
 
-        let mut params = ParamBatch::with_capacity(chunk.len() * col_count);
-        for entity in chunk {
-            entity.write_params(&mut params)?;
-        }
+        let params = collect_pg_batch_params(chunk, col_count)?;
         let refs = params.as_refs();
 
         let affected = client
@@ -125,6 +136,53 @@ where
     }
 
     Ok(total_affected)
+}
+
+pub(crate) async fn client_insert_many_returning<'p, C: GenericClient + Sync, T, R>(
+    client: &C,
+    entities: &'p [T],
+) -> ParsqlResult<Vec<R>>
+where
+    T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    R: FromRow<Row, Error = ParsqlError> + Send,
+{
+    let returning_sql = T::RETURNING_SQL.ok_or_else(|| {
+        ParsqlError::InvalidQuery(
+            "insert_many_returning requires #[returning(\"...\")] on #[derive(Insertable)]"
+                .to_string(),
+        )
+    })?;
+    if entities.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let col_count = T::COLUMNS.len().max(1);
+    let chunk_size = (PG_MAX_BATCH_PARAMS / col_count).max(1);
+    let mut results = Vec::with_capacity(entities.len());
+
+    for chunk in entities.chunks(chunk_size) {
+        let sql = build_insert_many_returning_sql::<Postgres>(
+            T::TABLE_SQL,
+            T::COLUMNS,
+            chunk.len(),
+            T::ON_CONFLICT_SQL,
+            returning_sql,
+        )?;
+        trace_sql!(&sql, dialect = "postgres", batch_rows = chunk.len());
+
+        let params = collect_pg_batch_params(chunk, col_count)?;
+        let refs = params.as_refs();
+
+        let rows = client
+            .query(&sql, refs.as_slice())
+            .await
+            .map_err(map_pg_err)?;
+        for row in &rows {
+            results.push(R::from_row(row)?);
+        }
+    }
+
+    Ok(results)
 }
 
 pub(crate) async fn client_update<'p, C: GenericClient + Sync, T>(
@@ -245,6 +303,26 @@ where
     row.as_ref().map(decode_first_col).transpose()
 }
 
+pub(crate) async fn client_fetch_scalars<'p, C: GenericClient + Sync, P>(
+    client: &C,
+    params: &'p P,
+) -> ParsqlResult<Vec<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: for<'a> FromSql<'a> + Send,
+{
+    let sql = P::SQL;
+    trace_sql!(sql, dialect = "postgres");
+    let stmt = client.prepare_cached(sql).await.map_err(map_pg_err)?;
+    let query_params = params.params()?;
+    let refs = query_params.as_refs();
+    let rows = client
+        .query(&stmt, refs.as_slice())
+        .await
+        .map_err(map_pg_err)?;
+    rows.iter().map(decode_first_col).collect()
+}
+
 pub(crate) async fn client_fetch_exists<'p, C: GenericClient + Sync, P>(
     client: &C,
     params: &'p P,
@@ -356,6 +434,209 @@ where
     rows.iter().map(to_model).collect()
 }
 
+macro_rules! impl_generic_client_crud_ops {
+    ($target:ty) => {
+        #[async_trait::async_trait]
+        impl CrudOps for $target {
+            async fn insert<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
+            where
+                T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+            {
+                $crate::crud_ops::client_insert(self, entity).await
+            }
+
+            async fn exec<'p, T>(&self, command: &'p T) -> ParsqlResult<u64>
+            where
+                T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+            {
+                $crate::crud_ops::client_execute(self, command).await
+            }
+
+            async fn insert_returning<'p, T, P>(&self, entity: &'p T) -> ParsqlResult<P>
+            where
+                T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+                P: for<'a> FromSql<'a> + Send + Sync,
+            {
+                $crate::crud_ops::client_insert_returning(self, entity).await
+            }
+
+            async fn insert_many<'p, T>(&self, entities: &'p [T]) -> ParsqlResult<u64>
+            where
+                T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+            {
+                $crate::crud_ops::client_insert_many(self, entities).await
+            }
+
+            async fn insert_many_returning<'p, T, R>(&self, entities: &'p [T]) -> ParsqlResult<Vec<R>>
+            where
+                T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+                R: FromRow<Row, Error = ParsqlError> + Send,
+            {
+                $crate::crud_ops::client_insert_many_returning(self, entities).await
+            }
+
+            async fn update<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
+            where
+                T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+            {
+                $crate::crud_ops::client_update(self, entity).await
+            }
+
+            async fn update_returning<'p, T>(&self, entity: &'p T) -> ParsqlResult<T::Result>
+            where
+                T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+                T::Result: FromRow<Row, Error = ParsqlError> + Send,
+            {
+                self.update_returning_opt(entity)
+                    .await?
+                    .ok_or(ParsqlError::NotFound)
+            }
+
+            async fn update_returning_opt<'p, T>(
+                &self,
+                entity: &'p T,
+            ) -> ParsqlResult<Option<T::Result>>
+            where
+                T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+                T::Result: FromRow<Row, Error = ParsqlError> + Send,
+            {
+                $crate::crud_ops::client_update_returning_opt(self, entity).await
+            }
+
+            async fn update_optimistic<'p, T>(&self, entity: &'p T) -> ParsqlResult<()>
+            where
+                T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
+            {
+                let affected = self.update(entity).await?;
+                ParsqlError::require_affected(
+                    affected,
+                    "optimistic lock conflict: row version mismatch or row not found",
+                )
+            }
+
+            async fn delete<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
+            where
+                T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+            {
+                $crate::crud_ops::client_delete(self, entity).await
+            }
+
+            async fn fetch<'p, P>(&self, params: &'p P) -> ParsqlResult<P::Result>
+            where
+                P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+                P::Result: FromRow<Row, Error = ParsqlError> + Send,
+            {
+                self.fetch_optional(params)
+                    .await?
+                    .ok_or(ParsqlError::NotFound)
+            }
+
+            async fn fetch_optional<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+            where
+                P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+                P::Result: FromRow<Row, Error = ParsqlError> + Send,
+            {
+                $crate::crud_ops::client_fetch_optional(self, params).await
+            }
+
+            async fn fetch_one_opt<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+            where
+                P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+                P::Result: FromRow<Row, Error = ParsqlError> + Send,
+            {
+                $crate::crud_ops::client_fetch_optional(self, params).await
+            }
+
+            async fn fetch_all<'p, P>(&self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+            where
+                P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+                P::Result: FromRow<Row, Error = ParsqlError> + Send,
+            {
+                $crate::crud_ops::client_fetch_all(self, params).await
+            }
+
+            async fn fetch_scalar<'p, P>(&self, params: &'p P) -> ParsqlResult<P::Result>
+            where
+                P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+                P::Result: for<'a> FromSql<'a> + Send,
+            {
+                $crate::crud_ops::client_fetch_scalar(self, params).await
+            }
+
+            async fn fetch_scalar_opt<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+            where
+                P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+                P::Result: for<'a> FromSql<'a> + Send,
+            {
+                $crate::crud_ops::client_fetch_scalar_opt(self, params).await
+            }
+
+            async fn fetch_scalars<'p, P>(&self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+            where
+                P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+                P::Result: for<'a> FromSql<'a> + Send,
+            {
+                $crate::crud_ops::client_fetch_scalars(self, params).await
+            }
+
+            async fn fetch_exists<'p, P>(&self, params: &'p P) -> ParsqlResult<bool>
+            where
+                P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+            {
+                $crate::crud_ops::client_fetch_exists(self, params).await
+            }
+
+            async fn filter<'p, Q>(&self, query: &'p Q) -> ParsqlResult<Vec<Q::Result>>
+            where
+                Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
+                Q::Result: FromRow<Row, Error = ParsqlError> + Send,
+            {
+                $crate::crud_ops::client_filter(self, query).await
+            }
+
+            async fn count<'p, Q>(&self, query: &'p Q) -> ParsqlResult<i64>
+            where
+                Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
+            {
+                $crate::crud_ops::client_count(self, query).await
+            }
+
+            async fn exists<'p, Q>(&self, query: &'p Q) -> ParsqlResult<bool>
+            where
+                Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
+            {
+                $crate::crud_ops::client_exists(self, query).await
+            }
+
+            async fn select<'p, P, F, R>(&self, params: &'p P, to_model: F) -> ParsqlResult<R>
+            where
+                P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+                F: FnMut(&Row) -> ParsqlResult<R> + Send,
+                R: Send,
+            {
+                $crate::crud_ops::client_select(self, params, to_model).await
+            }
+
+            async fn select_all<'p, P, F, R>(
+                &self,
+                params: &'p P,
+                to_model: F,
+            ) -> ParsqlResult<Vec<R>>
+            where
+                P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+                F: FnMut(&Row) -> ParsqlResult<R> + Send,
+                R: Send,
+            {
+                $crate::crud_ops::client_select_all(self, params, to_model).await
+            }
+        }
+    };
+}
+
+pub(crate) use impl_generic_client_crud_ops;
+
+impl_generic_client_crud_ops!(PoolClient);
+
 #[async_trait::async_trait]
 impl CrudOps for Pool {
     async fn insert<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
@@ -389,6 +670,15 @@ impl CrudOps for Pool {
     {
         let client = self.get().await.map_err(map_pool_err)?;
         client_insert_many(&client, entities).await
+    }
+
+    async fn insert_many_returning<'p, T, R>(&self, entities: &'p [T]) -> ParsqlResult<Vec<R>>
+    where
+        T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        R: FromRow<Row, Error = ParsqlError> + Send,
+    {
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_insert_many_returning(&client, entities).await
     }
 
     async fn update<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
@@ -492,6 +782,15 @@ impl CrudOps for Pool {
         client_fetch_scalar_opt(&client, params).await
     }
 
+    async fn fetch_scalars<'p, P>(&self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+        P::Result: for<'a> FromSql<'a> + Send,
+    {
+        let client = self.get().await.map_err(map_pool_err)?;
+        client_fetch_scalars(&client, params).await
+    }
+
     async fn fetch_exists<'p, P>(&self, params: &'p P) -> ParsqlResult<bool>
     where
         P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
@@ -577,6 +876,18 @@ where
     T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
 {
     CrudOps::insert_many(pool, entities).await
+}
+
+/// Inserts multiple records via the connection pool in chunked multi-row `INSERT ... RETURNING`
+/// batches and decodes all returned rows.
+///
+/// Requires `#[returning("...")]` on `T`'s `#[derive(Insertable)]`.
+pub async fn insert_many_returning<'p, T, R>(pool: &Pool, entities: &'p [T]) -> ParsqlResult<Vec<R>>
+where
+    T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    R: FromRow<Row, Error = ParsqlError> + Send,
+{
+    CrudOps::insert_many_returning(pool, entities).await
 }
 
 /// Updates records via the connection pool and returns the number of affected rows.
@@ -685,6 +996,16 @@ where
     P::Result: for<'a> FromSql<'a> + Send,
 {
     CrudOps::fetch_scalar_opt(pool, params).await
+}
+
+/// Executes a static query via the connection pool and decodes the first column of all matching rows
+/// into `Vec<P::Result>`.
+pub async fn fetch_scalars<'p, P>(pool: &Pool, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: for<'a> FromSql<'a> + Send,
+{
+    CrudOps::fetch_scalars(pool, params).await
 }
 
 /// Executes a static query via the connection pool and returns `true` if at least one row matched.

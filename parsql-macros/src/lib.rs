@@ -4,6 +4,8 @@
 
 use proc_macro::TokenStream;
 
+#[cfg(test)]
+mod compile_fail_tests;
 mod crate_path;
 mod deletable;
 mod filterable;
@@ -13,6 +15,7 @@ mod inline_sql;
 mod insertable;
 mod queryable;
 mod schema_check;
+mod scope_policy;
 mod sql_enum;
 mod sql_params;
 mod tokenizer;
@@ -37,7 +40,10 @@ pub fn derive_sql_enum(input: TokenStream) -> TokenStream {
         result,
         column,
         version,
-        coalesce
+        coalesce,
+        allow_full_table,
+        allow_unscoped,
+        scope
     )
 )]
 pub fn derive_updateable(input: TokenStream) -> TokenStream {
@@ -66,7 +72,9 @@ pub fn derive_insertable(input: TokenStream) -> TokenStream {
         limit,
         offset,
         distinct,
-        column
+        column,
+        allow_unscoped,
+        scope
     )
 )]
 pub fn derive_queryable(input: TokenStream) -> TokenStream {
@@ -74,19 +82,31 @@ pub fn derive_queryable(input: TokenStream) -> TokenStream {
 }
 
 /// Derive macro for generating dialect-aware static `DELETE` commands.
-#[proc_macro_derive(Deletable, attributes(table, where_clause, returning, result, column))]
+#[proc_macro_derive(
+    Deletable,
+    attributes(
+        table,
+        where_clause,
+        returning,
+        result,
+        column,
+        allow_full_table,
+        allow_unscoped,
+        scope
+    )
+)]
 pub fn derive_deletable(input: TokenStream) -> TokenStream {
     deletable::derive_deletable_impl(input)
 }
 
 /// Derive macro for binding SQLite query/command parameters (`SqlParams<dyn SqliteToSql>`).
-#[proc_macro_derive(SqlParamsSqlite, attributes(where_clause, having, column))]
+#[proc_macro_derive(SqlParamsSqlite, attributes(where_clause, having, column, scope))]
 pub fn derive_sql_params_sqlite(input: TokenStream) -> TokenStream {
     sql_params::derive_sql_params_sqlite_impl(input)
 }
 
 /// Derive macro for binding PostgreSQL query/command parameters (`SqlParams<dyn PgToSql + Sync>`).
-#[proc_macro_derive(SqlParamsPostgres, attributes(where_clause, having, column))]
+#[proc_macro_derive(SqlParamsPostgres, attributes(where_clause, having, column, scope))]
 pub fn derive_sql_params_postgres(input: TokenStream) -> TokenStream {
     sql_params::derive_sql_params_postgres_impl(input)
 }
@@ -94,7 +114,7 @@ pub fn derive_sql_params_postgres(input: TokenStream) -> TokenStream {
 /// Derive macro for binding SQLite `UPDATE` parameters (`UpdateParams<dyn SqliteToSql + 'p>`).
 #[proc_macro_derive(
     UpdateParamsSqlite,
-    attributes(update, update_expr, where_clause, column, version, coalesce)
+    attributes(update, update_expr, where_clause, column, version, coalesce, scope)
 )]
 pub fn derive_update_params_sqlite(input: TokenStream) -> TokenStream {
     update_params::derive_update_params_sqlite_impl(input)
@@ -103,7 +123,7 @@ pub fn derive_update_params_sqlite(input: TokenStream) -> TokenStream {
 /// Derive macro for binding PostgreSQL `UPDATE` parameters (`UpdateParams<dyn PgToSql + Sync + 'p>`).
 #[proc_macro_derive(
     UpdateParamsPostgres,
-    attributes(update, update_expr, where_clause, column, version, coalesce)
+    attributes(update, update_expr, where_clause, column, version, coalesce, scope)
 )]
 pub fn derive_update_params_postgres(input: TokenStream) -> TokenStream {
     update_params::derive_update_params_postgres_impl(input)
@@ -136,8 +156,11 @@ pub fn derive_from_row_postgres(input: TokenStream) -> TokenStream {
         filter,
         sort,
         paginate,
+        keyset,
         skip,
-        column
+        column,
+        allow_unscoped,
+        scope
     )
 )]
 pub fn derive_filterable_sqlite(input: TokenStream) -> TokenStream {
@@ -159,8 +182,11 @@ pub fn derive_filterable_sqlite(input: TokenStream) -> TokenStream {
         filter,
         sort,
         paginate,
+        keyset,
         skip,
-        column
+        column,
+        allow_unscoped,
+        scope
     )
 )]
 pub fn derive_filterable_postgres(input: TokenStream) -> TokenStream {

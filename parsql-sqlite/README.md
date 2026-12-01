@@ -1,17 +1,22 @@
 # parsql-sqlite
 
-Synchronous and optional async SQLite adapter (`rusqlite` + `prepare_cached`) for [`parsql`](https://crates.io/crates/parsql) v0.6.0.
+Synchronous and optional async SQLite adapter (`rusqlite` + `prepare_cached`) for [`parsql`](https://crates.io/crates/parsql) v0.6.1.
 
 ## Installation
 
 ```toml
 [dependencies]
-parsql = { version = "0.6.0", features = ["sqlite"] }
+parsql = { version = "0.6.1", features = ["sqlite"] }
 # Optional async wrapper (AsyncSqlitePool / AsyncCrudOps + SqlitePragmas::hardened()):
-# parsql = { version = "0.6.0", features = ["sqlite-async"] }
+# parsql = { version = "0.6.1", features = ["sqlite-async"] }
 # or directly:
-# parsql-sqlite = { version = "0.6.0", features = ["tokio"] }
+# parsql-sqlite = { version = "0.6.1", features = ["tokio"] }
 ```
+
+## Highlights
+
+- `CrudOps` & `AsyncCrudOps`: `insert`, `insert_returning`, `insert_many`, `insert_many_returning`, `fetch`, `fetch_optional`, `fetch_all`, `fetch_scalar`, `fetch_scalar_opt`, `fetch_scalars`, `filter`, `count`, `exists`, plus `tx_*` helpers.
+- Type-safe `#[keyset(...)]` / `Keyset<K>` / `CursorPage<T>` cursor pagination and compile-time `#[scope]` / `[scope.tables]` row isolation.
 
 ## Quick Example
 
@@ -65,4 +70,4 @@ fn demo(conn: &Connection) -> ParsqlResult<()> {
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](../LICENSE-APACHE) or [MIT license](../LICENSE-MIT) at your option.
+Licensed under either of [Apache License, Version 2.0](https://github.com/brkmustu/parsql/blob/master/LICENSE-APACHE) or [MIT license](https://github.com/brkmustu/parsql/blob/master/LICENSE-MIT) at your option.

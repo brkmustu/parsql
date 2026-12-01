@@ -3,6 +3,7 @@ name = "parsql-scramdb"
 description = "Asynchronous ScramDB (PostgreSQL-compatible UTAP with branching & ANODE vector search) adapter for parsql."
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 categories.workspace = true
 keywords.workspace = true
 repository.workspace = true

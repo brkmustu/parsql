@@ -3,6 +3,7 @@ name = "parsql-cli"
 authors.workspace = true
 description = "Interactive TUI and CLI migration manager for parsql."
 edition.workspace = true
+rust-version.workspace = true
 categories.workspace = true
 keywords.workspace = true
 repository.workspace = true
@@ -26,7 +27,7 @@ anyhow = "1.0"
 
 # Migration & MCP framework
 parsql-migrations = { workspace = true }
-parsql-mcp = { path = "../parsql-mcp", version = "0.6.0", default-features = false }
+parsql-mcp = { path = "../parsql-mcp", version = "0.6.1", default-features = false }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

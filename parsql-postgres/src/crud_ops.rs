@@ -3,7 +3,7 @@
 
 use parsql_core::dialect::Postgres;
 use parsql_core::error::{ParsqlError, ParsqlResult};
-use parsql_core::query::build_insert_many_sql;
+use parsql_core::query::{build_insert_many_returning_sql, build_insert_many_sql};
 use parsql_core::trace_sql;
 use parsql_core::traits::{
     DynamicQuery, FromRow, ParamBatch, SqlCommand, SqlInsert, SqlParams, SqlQuery, UpdateParams,
@@ -76,6 +76,20 @@ where
     decode_first_col(&row)
 }
 
+pub(crate) fn collect_pg_batch_params<'p, T>(
+    chunk: &'p [T],
+    col_count: usize,
+) -> ParsqlResult<ParamBatch<'p, dyn ToSql + Sync + 'p>>
+where
+    T: SqlParams<dyn ToSql + Sync + 'p>,
+{
+    let mut params = ParamBatch::with_capacity(chunk.len() * col_count);
+    for entity in chunk {
+        entity.write_params(&mut params)?;
+    }
+    Ok(params)
+}
+
 pub(crate) fn exec_insert_many<'p, C: GenericClient, T>(
     conn: &mut C,
     entities: &'p [T],
@@ -103,10 +117,7 @@ where
         )?;
         trace_sql!(&sql, dialect = "postgres", batch_rows = chunk.len());
 
-        let mut params = ParamBatch::with_capacity(chunk.len() * col_count);
-        for entity in chunk {
-            entity.write_params(&mut params)?;
-        }
+        let params = collect_pg_batch_params(chunk, col_count)?;
         let refs = params.as_refs();
 
         let affected = conn.execute(&sql, refs.as_slice()).map_err(map_pg_err)?;
@@ -114,6 +125,50 @@ where
     }
 
     Ok(total_affected)
+}
+
+pub(crate) fn exec_insert_many_returning<'p, C: GenericClient, T, R>(
+    conn: &mut C,
+    entities: &'p [T],
+) -> ParsqlResult<Vec<R>>
+where
+    T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    R: FromRow<Row, Error = ParsqlError>,
+{
+    let returning_sql = T::RETURNING_SQL.ok_or_else(|| {
+        ParsqlError::InvalidQuery(
+            "insert_many_returning requires #[returning(\"...\")] on #[derive(Insertable)]"
+                .to_string(),
+        )
+    })?;
+    if entities.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let col_count = T::COLUMNS.len().max(1);
+    let chunk_size = (PG_MAX_BATCH_PARAMS / col_count).max(1);
+    let mut results = Vec::with_capacity(entities.len());
+
+    for chunk in entities.chunks(chunk_size) {
+        let sql = build_insert_many_returning_sql::<Postgres>(
+            T::TABLE_SQL,
+            T::COLUMNS,
+            chunk.len(),
+            T::ON_CONFLICT_SQL,
+            returning_sql,
+        )?;
+        trace_sql!(&sql, dialect = "postgres", batch_rows = chunk.len());
+
+        let params = collect_pg_batch_params(chunk, col_count)?;
+        let refs = params.as_refs();
+
+        let rows = conn.query(&sql, refs.as_slice()).map_err(map_pg_err)?;
+        for row in &rows {
+            results.push(R::from_row(row)?);
+        }
+    }
+
+    Ok(results)
 }
 
 pub(crate) fn exec_update<'p, C: GenericClient, T>(
@@ -219,6 +274,22 @@ where
         .query_opt(sql, refs.as_slice())
         .map_err(map_pg_err)?;
     row.as_ref().map(decode_first_col).transpose()
+}
+
+pub(crate) fn exec_fetch_scalars<'p, C: GenericClient, P>(
+    conn: &mut C,
+    params: &'p P,
+) -> ParsqlResult<Vec<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    P::Result: for<'a> FromSql<'a>,
+{
+    let sql = P::SQL;
+    trace_sql!(sql, dialect = "postgres");
+    let query_params = params.params()?;
+    let refs = query_params.as_refs();
+    let rows = conn.query(sql, refs.as_slice()).map_err(map_pg_err)?;
+    rows.iter().map(decode_first_col).collect()
 }
 
 pub(crate) fn exec_fetch_exists<'p, C: GenericClient, P>(
@@ -338,6 +409,14 @@ impl CrudOps for Client {
         exec_insert_many(self, entities)
     }
 
+    fn insert_many_returning<'p, T, R>(&mut self, entities: &'p [T]) -> ParsqlResult<Vec<R>>
+    where
+        T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        R: FromRow<Row, Error = ParsqlError>,
+    {
+        exec_insert_many_returning(self, entities)
+    }
+
     fn update<'p, T>(&mut self, entity: &'p T) -> ParsqlResult<u64>
     where
         T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p>,
@@ -423,6 +502,14 @@ impl CrudOps for Client {
         exec_fetch_scalar_opt(self, params)
     }
 
+    fn fetch_scalars<'p, P>(&mut self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+    where
+        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+        P::Result: for<'a> FromSql<'a>,
+    {
+        exec_fetch_scalars(self, params)
+    }
+
     fn fetch_exists<'p, P>(&mut self, params: &'p P) -> ParsqlResult<bool>
     where
         P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
@@ -501,6 +588,21 @@ where
     T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
 {
     exec_insert_many(client, entities)
+}
+
+/// Inserts multiple records in chunked multi-row `INSERT ... RETURNING` batches and decodes all
+/// returned rows.
+///
+/// Requires `#[returning("...")]` on `T`'s `#[derive(Insertable)]`.
+pub fn insert_many_returning<'p, T, R>(
+    client: &mut Client,
+    entities: &'p [T],
+) -> ParsqlResult<Vec<R>>
+where
+    T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    R: FromRow<Row, Error = ParsqlError>,
+{
+    exec_insert_many_returning(client, entities)
 }
 
 /// Updates records and returns the number of affected rows.
@@ -609,6 +711,15 @@ where
     P::Result: for<'a> FromSql<'a>,
 {
     exec_fetch_scalar_opt(client, params)
+}
+
+/// Executes a static query and decodes the first column of all matching rows into `Vec<P::Result>`.
+pub fn fetch_scalars<'p, P>(client: &mut Client, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p>,
+    P::Result: for<'a> FromSql<'a>,
+{
+    exec_fetch_scalars(client, params)
 }
 
 /// Executes a static query and returns `true` if at least one row matched.

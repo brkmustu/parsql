@@ -55,6 +55,18 @@ where
     CrudOps::insert_many(tx, entities).await
 }
 
+/// Inserts multiple records with `RETURNING` within a transaction and decodes all returned rows.
+pub async fn tx_insert_many_returning<'p, T, R>(
+    tx: &Transaction<'_>,
+    entities: &'p [T],
+) -> ParsqlResult<Vec<R>>
+where
+    T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    R: FromRow<Row, Error = ParsqlError> + Send,
+{
+    CrudOps::insert_many_returning(tx, entities).await
+}
+
 /// Updates records within a transaction.
 pub async fn tx_update<'p, T>(tx: &Transaction<'_>, entity: &'p T) -> ParsqlResult<u64>
 where
@@ -171,6 +183,18 @@ where
     P::Result: for<'a> FromSql<'a> + Send,
 {
     CrudOps::fetch_scalar_opt(tx, params).await
+}
+
+/// Fetches the first column of all matching rows into `Vec<P::Result>` within a transaction.
+pub async fn tx_fetch_scalars<'p, P>(
+    tx: &Transaction<'_>,
+    params: &'p P,
+) -> ParsqlResult<Vec<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: for<'a> FromSql<'a> + Send,
+{
+    CrudOps::fetch_scalars(tx, params).await
 }
 
 /// Returns `true` if a static query yields at least one row within a transaction.

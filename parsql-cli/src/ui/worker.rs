@@ -57,6 +57,7 @@ pub enum WorkerResponse {
         connected_url: Option<String>,
         lint_results: Vec<(SqlFileMigration, LintReport)>,
         dialect: LintDialect,
+        connection_error: Option<String>,
     },
     RunFinished {
         outcome: EngineRunOutcome,
@@ -257,15 +258,18 @@ fn load_status_or_disk(
                     connected_url: Some(url.clone()),
                     lint_results,
                     dialect,
+                    connection_error: None,
                 };
             }
             Err(err) => {
                 // Still show local disk migrations even if live DB fails
                 let disk_statuses = map_disk_statuses(&lint_results);
-                let _ = disk_statuses;
-                return WorkerResponse::Error {
-                    operation: "load status",
-                    message: err.to_string(),
+                return WorkerResponse::StatusLoaded {
+                    statuses: disk_statuses,
+                    connected_url: None,
+                    lint_results,
+                    dialect,
+                    connection_error: Some(err.to_string()),
                 };
             }
         }
@@ -277,6 +281,7 @@ fn load_status_or_disk(
         connected_url: None,
         lint_results,
         dialect,
+        connection_error: None,
     }
 }
 
@@ -302,4 +307,50 @@ fn map_disk_statuses(lint_results: &[(SqlFileMigration, LintReport)]) -> Vec<Det
             },
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn load_status_or_disk_surfaces_offline_migrations_when_db_fails() {
+        let dir = TempDir::new().unwrap();
+        let mig_dir = dir.path().join("migrations");
+        fs::create_dir_all(&mig_dir).unwrap();
+        fs::write(
+            mig_dir.join("001_create_items.up.sql"),
+            "CREATE TABLE items (id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+
+        let corrupt_db = dir.path().join("corrupt.db");
+        fs::write(&corrupt_db, b"not a sqlite db").unwrap();
+        let bad_url = format!("sqlite:{}", corrupt_db.display());
+
+        let resp = load_status_or_disk(
+            mig_dir.to_str().unwrap(),
+            MigrationConfig::default(),
+            Some(bad_url),
+            LintDialect::Sqlite,
+        );
+
+        match resp {
+            WorkerResponse::StatusLoaded {
+                statuses,
+                connected_url,
+                connection_error,
+                ..
+            } => {
+                assert!(connected_url.is_none());
+                assert!(connection_error.is_some());
+                assert_eq!(statuses.len(), 1);
+                assert_eq!(statuses[0].version, 1);
+                assert_eq!(statuses[0].name, "create_items");
+            }
+            _ => panic!("Expected StatusLoaded fallback with connection_error"),
+        }
+    }
 }

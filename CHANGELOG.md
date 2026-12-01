@@ -2,6 +2,48 @@
 
 All notable changes to the `parsql` workspace are documented in this file.
 
+## [0.6.1] - 2026-12-01
+
+### Added
+- **Multi-Row `insert_many_returning`:** Added `build_insert_many_returning_sql` in `parsql-core`, `CrudOps::insert_many_returning`, `tx_insert_many_returning`, and `AsyncCrudOps::insert_many_returning` across all 5 backend crates (`parsql-sqlite`, `parsql-postgres`, `parsql-tokio-postgres` including `CachedClient`, `parsql-deadpool-postgres`, and `parsql-scramdb`) for batched `INSERT ... RETURNING` decoding full `FromRow` projections in a single round-trip.
+- **Type-Safe Keyset / Cursor Pagination (`Keyset<K>`, `CursorPage<T>`, `#[keyset(...)]`):**
+  - Added `Keyset<K>` (`Keyset::first`, `Keyset::after`, `Keyset::for_cursor_page`), `CursorPage<T>` (`CursorPage::from_fetched` using `LIMIT + 1` to determine `has_more` without an extra `COUNT(*)`, `CursorPage::next_cursor`), `SqlBuffer::push_keyset_condition`, and `SqlBuffer::push_keyset_order_by` in `parsql-core`.
+  - Extended `#[derive(Filterable)]` with `#[keyset(column = "...", direction = "asc"|"desc")]` and composite row-value comparisons `#[keyset(columns = "c1, c2", ...)]` (1–4 columns, `Keyset<K>` and `Option<Keyset<K>>` fallback to `#[default_order_by]`, compile-time conflict guards with `#[sort]` / `#[paginate]` / `#[scope]` / `#[filter]`, ignored in `count` / `exists`).
+- **Multi-Row Scalar Fetching (`fetch_scalars` / `tx_fetch_scalars`):** Added `fetch_scalars` and `tx_fetch_scalars` across all 5 backend crates (`parsql-sqlite` sync/tx/async, `parsql-postgres`, `parsql-tokio-postgres` including `CachedClient`, `parsql-deadpool-postgres`, and `parsql-scramdb`), completing the `fetch_scalar` / `fetch_scalar_opt` / `fetch_scalars` triad for single-column list queries without manual `select_all` closures.
+- **Zero-Escape Compile-Time User/Tenant Isolation (`#[scope]`, `scoped(...)`, `parsql.toml [scope.tables]`):**
+  - Added field-level `#[scope]` and struct-level `#[scope("col1", ...)]` enforcement across `Queryable`, `Updateable`, `Deletable`, and `Filterable` (rejecting missing scope references in `#[where_clause]`, rejecting `Option<T>` / `is_null` / `is_not_null` scoped filters on `Filterable`, and validating scoped columns in `schema-check`).
+  - Added `scoped("col", ...)` and explicit `unscoped` prefix modifiers to `sql_query!` and `sql_exec!` (combinable with `owned` in any order), ignoring comments, string literals, and aggregate `FILTER (WHERE ...)` clauses at compile time.
+  - Added project-wide `[scope.tables]` policy enforcement loaded from `parsql.toml` (zero new proc-macro dependencies, `mtime`-cached, and tracked via `include_bytes!`) enforcing required tenant/user columns across inline `SELECT`/`UPDATE`/`DELETE` SQL and derive macros, with explicit `#[allow_unscoped]` / `unscoped` opt-outs and `ScopeConfig` / `ScopeColumns` support in `parsql-cli`.
+- **Prepared Statement Cache (`parsql-tokio-postgres::CachedClient`):** Added `CachedClient` wrapping `tokio_postgres::Client` with an internal `Mutex<HashMap<&'static str, Statement>>` cache (never held across `.await`), `prepare_cached`, `clear_cache`, `client()` / `into_inner()`, and full `CrudOps` implementation.
+- **Shared SQL Lexer (`parsql-core::sql_lex`):** Added zero-dependency line comment, nested/standard block comment, single/double-quoted literal, and `PostgreSQL` dollar-quoted literal (`$$...$$`, `$tag$...$tag$`) scanning helpers with 1-based line tracking, reused by `parsql-migrations::linter`.
+- **Direct `CrudOps` for `deadpool_postgres::Client` (`PoolClient`):** Enabled `CrudOps` directly on pooled `deadpool_postgres::Object` / `Client` connections alongside `parsql-scramdb` pool and error fidelity improvements.
+- **Aliased `Queryable` Column Projection:** Added `#[select_columns("alias")]` support to `#[derive(Queryable)]` using `ConstSqlBuf::prefixed_columns_len` / `push_prefixed_columns` for compile-time aliased column lists.
+- **Full-Table Mutation Opt-In (`#[allow_full_table]`):** Added `#[allow_full_table]` opt-in attribute for `#[derive(Updateable)]` and `#[derive(Deletable)]` structs without a `#[where_clause]` or `#[version]` guard.
+- **JSON CLI Bridge (`parsql-cli`):**
+  - Added `parsql version --json` (dispatched prior to `parsql.toml` loading so malformed configs do not break version discovery).
+  - Added `--format json` (`schema_version = 1` envelope) to `parsql migrate lint`, `parsql migrate validate`, and `parsql schema check`, plus single-file `--file` linting in `parsql migrate lint` (with `.down.sql` `DDL001` exemption) and machine-readable error reporting on unreadable lint targets or missing `DATABASE_URL`.
+- **Offline Compile-Fail Diagnostic Suite (`parsql-macros::compile_fail_tests`):** Added systematic `syn::Error` verification for full-table mutation guards, `#[scope]` and `[scope.tables]` enforcement, conflicting `#[select]` + `#[select_columns]`, inline SQL parameter/placeholder checks, and `schema-check` snapshot diagnostics.
+- **Workspace MSRV Inheritance:** Set `rust-version = "1.88"` in `[workspace.package]` and inherited `rust-version.workspace = true` across all workspace member crates.
+
+### Changed & Improved
+- **Modularized `parsql-macros::schema_check`:** Split monolithic `schema_check.rs` into focused submodules (`mod.rs`, `snapshot.rs`, `sql_parser.rs`, `type_check.rs`, `live.rs`) with full behavioral parity.
+- **Multi-Schema `DatabaseSchema::diff` & PG Type Normalization (`parsql-migrations`):** Keyed `DatabaseSchema::diff` by normalized `(schema, table_name)` so `auth.users` and `public.users` remain isolated, and added `normalize_sql_type` (shared by `introspect.rs` and `ddl_schema.rs`) to eliminate false drift between `PostgreSQL` DDL aliases (`BIGSERIAL`, `VARCHAR(255)`, `TIMESTAMPTZ`, `INT4`, `BOOL`) and `information_schema` types.
+- **Macro & Linter Hardening:** Added `#[column(sql_enum)]` support in `Filterable`, hardened `parsql-macros::tokenizer` and `parsql-migrations::linter` against dollar-quoted bodies, comments, and inline `-- parsql:ignore` directives, and expanded `parsql-sqlite` integration coverage.
+
+### Fixed & Hardened
+- **Safe Macro Defaults & SQL Correctness (`parsql-macros`):**
+  - Guarded `#[derive(Updateable)]` and `#[derive(Deletable)]` against accidental full-table mutations unless `#[where_clause("...")]`, `#[version]`, or `#[allow_full_table]` is specified.
+  - Parenthesized `#[where_clause]` predicates when combined with `#[version]` optimistic locking (`WHERE (...) AND "version" = $N`) so `OR` clauses preserve precedence.
+  - Emitted `LIMIT -1` before `OFFSET N` for `SQLite` in `#[derive(Queryable)]` when `#[offset(N)]` is used without `#[limit(...)]`.
+- **`parsql-mcp` Hardening & Codegen Fixes:**
+  - Added opt-in `--allow-url-override` and `--allow-analyze` security gates (both disabled by default) and exposed `allow_url_override` / `allow_analyze` in `parsql://config`.
+  - Restricted `explain_postgres` plain `EXPLAIN` fallback to SQLSTATE `42601` / `0A000` or `FORMAT`/`JSON` errors, propagating `57014` (`statement_timeout`) and non-syntax errors immediately.
+  - Added `"gen"` (Rust 2024 keyword) as `r#gen` in `codegen::sanitize_field_name`, emitted `#[column("...")]` for non-raw sanitized identifiers (`self_`, `Self_`, `super_`, `crate_`) across `FromRow`, `Insertable`, `Updateable`, and `Filterable`, and fixed `#[where_clause("{pk_name} = :{pk_param}")]` binding.
+- **Migration Dry-Run & Dialect Resilience (`parsql-migrations`, `parsql-cli`):**
+  - Propagated `fetch_applied_map_if_available(...)?` errors in `MigrationEngine::run(..., dry_run = true)` matching `rollback(..., dry_run = true)`.
+  - Fixed `build_validate_json_report` to detect `scramdb://` URLs as `LintDialect::ScramDb`.
+  - Hardened Ratatui TUI status loading with offline fallback when database connections are unavailable.
+
 ## [0.6.0] - 2026-11-30
 
 ### Added

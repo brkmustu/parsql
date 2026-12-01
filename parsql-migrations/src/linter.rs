@@ -3,6 +3,10 @@
 //! Scans SQL statements without pulling in a full AST parser, skipping string
 //! literals and comments so commentary never triggers false positives.
 
+use parsql_core::sql_lex::{
+    consume_dollar_quoted, consume_double_quoted, consume_single_quoted, parse_dollar_quote_tag,
+    skip_comment,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::loader::SqlFileMigration;
@@ -109,160 +113,215 @@ struct SqlStatement {
     /// Whitespace-normalized text with string literals and comments stripped.
     cleaned: String,
     preview: String,
+    ignored_rules: Vec<String>,
 }
 
-fn consume_quoted(sql: &str, mut i: usize, quote: u8, line: &mut usize) -> usize {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    i += 1;
-    while i < len {
-        if bytes[i] == b'\n' {
-            *line += 1;
+fn is_rule_id_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    let letter_count = bytes.iter().take_while(|b| b.is_ascii_alphabetic()).count();
+    let digit_count = bytes[letter_count..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    letter_count > 0 && digit_count > 0 && letter_count + digit_count == bytes.len()
+}
+
+fn parse_ignore_directives(comment_text: &str) -> Vec<String> {
+    let lower = comment_text.to_ascii_lowercase();
+    let Some(idx) = lower.find("parsql:ignore") else {
+        return Vec::new();
+    };
+    let rest = &comment_text[idx + "parsql:ignore".len()..];
+    let mut rules = Vec::new();
+    for tok in rest.split(|c: char| c.is_whitespace() || c == ',') {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        if bytes[i] == quote {
-            i += 1;
-            if i < len && bytes[i] == quote {
-                i += 1;
-            } else {
-                break;
+        let upper = trimmed.to_ascii_uppercase();
+        if is_rule_id_token(&upper) {
+            if !rules.contains(&upper) {
+                rules.push(upper);
             }
         } else {
-            let c = sql[i..].chars().next().expect("valid utf-8");
-            i += c.len_utf8();
+            break;
         }
     }
-    i
+    rules
 }
 
-fn skip_comment(bytes: &[u8], i: usize, line: &mut usize) -> Option<usize> {
-    let len = bytes.len();
-    if i + 1 >= len {
-        return None;
-    }
-    if bytes[i] == b'-' && bytes[i + 1] == b'-' {
-        let mut pos = i + 2;
-        while pos < len && bytes[pos] != b'\n' {
-            pos += 1;
-        }
-        return Some(pos);
-    }
-    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-        let mut pos = i + 2;
-        while pos + 1 < len && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/') {
-            if bytes[pos] == b'\n' {
-                *line += 1;
+#[derive(Default)]
+struct StmtScanState {
+    start_line: Option<usize>,
+    cleaned: String,
+    preview: String,
+    current_ignores: Vec<String>,
+    pending_ignores: Vec<String>,
+    pending_ignores_line: Option<usize>,
+    last_stmt_on_line: Option<(usize, usize)>,
+}
+
+impl StmtScanState {
+    fn ensure_started(&mut self, line: usize) {
+        if self.start_line.is_none() {
+            self.start_line = Some(line);
+            if self.pending_ignores_line.is_some_and(|prev| line <= prev + 1) {
+                self.current_ignores.append(&mut self.pending_ignores);
+            } else {
+                self.pending_ignores.clear();
             }
-            pos += 1;
+            self.pending_ignores_line = None;
         }
-        return Some(if pos + 1 < len { pos + 2 } else { len });
     }
-    None
+
+    fn handle_comment(
+        &mut self,
+        comment_start_line: usize,
+        end_line: usize,
+        comment_text: &str,
+        statements: &mut [SqlStatement],
+    ) {
+        let directives = parse_ignore_directives(comment_text);
+        if self.start_line.is_some() {
+            self.current_ignores.extend(directives);
+        } else if let Some((stmt_idx, stmt_end_line)) = self.last_stmt_on_line
+            && stmt_end_line == comment_start_line
+        {
+            statements[stmt_idx].ignored_rules.extend(directives);
+        } else {
+            if self
+                .pending_ignores_line
+                .is_some_and(|prev| comment_start_line > prev + 1)
+            {
+                self.pending_ignores.clear();
+            }
+            if !directives.is_empty() {
+                self.pending_ignores.extend(directives);
+                self.pending_ignores_line = Some(end_line);
+            } else if !self.pending_ignores.is_empty() {
+                self.pending_ignores_line = Some(end_line);
+            }
+        }
+        if !self.cleaned.ends_with(' ') && !self.cleaned.is_empty() {
+            self.cleaned.push(' ');
+        }
+    }
+
+    fn finish_statement(&mut self, line: usize, statements: &mut Vec<SqlStatement>) {
+        if let Some(start) = self.start_line.take() {
+            let trimmed = self.cleaned.trim().to_string();
+            if trimmed.is_empty() {
+                self.current_ignores.clear();
+            } else {
+                statements.push(SqlStatement {
+                    start_line: start,
+                    cleaned: trimmed,
+                    preview: make_preview(&self.preview),
+                    ignored_rules: std::mem::take(&mut self.current_ignores),
+                });
+                self.last_stmt_on_line = Some((statements.len() - 1, line));
+            }
+        } else {
+            self.current_ignores.clear();
+        }
+        self.pending_ignores.clear();
+        self.pending_ignores_line = None;
+        self.cleaned.clear();
+        self.preview.clear();
+    }
 }
 
-/// Splits raw SQL into statements while stripping string literals and comments.
+/// Splits raw SQL into statements while stripping string literals, dollar-quoted bodies,
+/// and comments, and attaching inline `-- parsql:ignore ...` rule suppressions.
 fn split_sql_statements(sql: &str) -> Vec<SqlStatement> {
-    let mut statements = Vec::new();
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-
+    let mut statements: Vec<SqlStatement> = Vec::new();
+    let mut state = StmtScanState::default();
+    let len = sql.len();
     let mut i = 0usize;
     let mut line = 1usize;
-    let mut stmt_start_line: Option<usize> = None;
-    let mut cleaned = String::new();
-    let mut preview = String::new();
 
     while i < len {
-        if let Some(next_i) = skip_comment(bytes, i, &mut line) {
-            i = next_i;
-            if !cleaned.ends_with(' ') && !cleaned.is_empty() {
-                cleaned.push(' ');
-            }
+        if let Some(comment) = skip_comment(sql, i, &mut line) {
+            state.handle_comment(comment.start_line, line, comment.body, &mut statements);
+            i = comment.next_pos;
             continue;
         }
 
         let ch = sql[i..].chars().next().expect("valid utf-8");
         let ch_len = ch.len_utf8();
 
-        // Single-quoted string literal '...'
-        if ch == '\'' {
-            if stmt_start_line.is_none() {
-                stmt_start_line = Some(line);
-            }
-            i = consume_quoted(sql, i, b'\'', &mut line);
-            cleaned.push_str(" '' ");
-            if preview.len() < 80 {
-                preview.push_str("'...'");
+        if ch == '$'
+            && let Some(tag) = parse_dollar_quote_tag(sql, i)
+        {
+            state.ensure_started(line);
+            i = consume_dollar_quoted(sql, i, tag, &mut line);
+            state.cleaned.push_str(" $$ ");
+            if state.preview.len() < 80 {
+                state.preview.push_str("$$...$$");
             }
             continue;
         }
 
-        // Double-quoted identifier "..."
-        if ch == '"' {
-            if stmt_start_line.is_none() {
-                stmt_start_line = Some(line);
+        if ch == '\'' {
+            state.ensure_started(line);
+            i = consume_single_quoted(sql, i, &mut line);
+            state.cleaned.push_str(" '' ");
+            if state.preview.len() < 80 {
+                state.preview.push_str("'...'");
             }
+            continue;
+        }
+
+        if ch == '"' {
+            state.ensure_started(line);
             let start = i;
-            i = consume_quoted(sql, i, b'"', &mut line);
+            i = consume_double_quoted(sql, i, &mut line);
             let ident = &sql[start..i];
-            cleaned.push_str(ident);
-            if preview.len() < 80 {
-                preview.push_str(ident);
+            state.cleaned.push_str(ident);
+            if state.preview.len() < 80 {
+                state.preview.push_str(ident);
             }
             continue;
         }
 
         if ch == ';' {
-            if let Some(start) = stmt_start_line.take() {
-                let trimmed = cleaned.trim().to_string();
-                if !trimmed.is_empty() {
-                    statements.push(SqlStatement {
-                        start_line: start,
-                        cleaned: trimmed,
-                        preview: make_preview(&preview),
-                    });
-                }
-            }
-            cleaned.clear();
-            preview.clear();
+            state.finish_statement(line, &mut statements);
             i += ch_len;
             continue;
         }
 
         if ch == '\n' {
             line += 1;
+            if state.start_line.is_none()
+                && state
+                    .pending_ignores_line
+                    .is_some_and(|prev| line > prev + 1)
+            {
+                state.pending_ignores.clear();
+                state.pending_ignores_line = None;
+            }
         }
 
         if ch.is_whitespace() {
-            if !cleaned.is_empty() && !cleaned.ends_with(' ') {
-                cleaned.push(' ');
+            if !state.cleaned.is_empty() && !state.cleaned.ends_with(' ') {
+                state.cleaned.push(' ');
             }
-            if !preview.is_empty() && !preview.ends_with(' ') && preview.len() < 80 {
-                preview.push(' ');
+            if !state.preview.is_empty() && !state.preview.ends_with(' ') && state.preview.len() < 80
+            {
+                state.preview.push(' ');
             }
         } else {
-            if stmt_start_line.is_none() {
-                stmt_start_line = Some(line);
-            }
-            cleaned.push(ch);
-            if preview.len() < 80 {
-                preview.push(ch);
+            state.ensure_started(line);
+            state.cleaned.push(ch);
+            if state.preview.len() < 80 {
+                state.preview.push(ch);
             }
         }
 
         i += ch_len;
     }
 
-    if let Some(start) = stmt_start_line {
-        let trimmed = cleaned.trim().to_string();
-        if !trimmed.is_empty() {
-            statements.push(SqlStatement {
-                start_line: start,
-                cleaned: trimmed,
-                preview: make_preview(&preview),
-            });
-        }
-    }
-
+    state.finish_statement(line, &mut statements);
     statements
 }
 
@@ -304,7 +363,13 @@ pub fn lint_sql(sql: &str, dialect: LintDialect) -> LintReport {
     for stmt in split_sql_statements(sql) {
         let words = tokenize_words(&stmt.cleaned);
         if !words.is_empty() {
-            lint_statement(&stmt, &words, dialect, has_no_tx_directive, &mut report);
+            let mut stmt_report = LintReport::new();
+            lint_statement(&stmt, &words, dialect, has_no_tx_directive, &mut stmt_report);
+            for issue in stmt_report.issues {
+                if !stmt.ignored_rules.iter().any(|r| r == &issue.rule_id) {
+                    report.push(issue);
+                }
+            }
         }
     }
 
@@ -361,11 +426,8 @@ fn lint_statement(
         });
     }
 
-    // DDL003: ALTER TABLE ... DROP COLUMN
-    if first_word == Some("ALTER")
-        && second_word == Some("TABLE")
-        && contains_subsequence(words, &["DROP", "COLUMN"])
-    {
+    // DDL003: ALTER TABLE ... DROP [COLUMN] <col>
+    if is_alter_table_drop_column(words) {
         report.push(LintIssue {
             rule_id: "DDL003".to_string(),
             severity: LintSeverity::Warning,
@@ -469,6 +531,92 @@ fn lint_scramdb_rules(stmt: &SqlStatement, words: &[String], report: &mut LintRe
     }
 }
 
+fn is_alter_table_drop_column(words: &[String]) -> bool {
+    if words.first().map(String::as_str) != Some("ALTER")
+        || words.get(1).map(String::as_str) != Some("TABLE")
+    {
+        return false;
+    }
+    if contains_subsequence(words, &["DROP", "COLUMN"]) {
+        return true;
+    }
+    for idx in 3..words.len() {
+        if words[idx] == "DROP" {
+            if words[2..idx]
+                .iter()
+                .any(|w| matches!(w.as_str(), "ALTER" | "MODIFY"))
+            {
+                continue;
+            }
+            let mut target_idx = idx + 1;
+            if words.get(target_idx).map(String::as_str) == Some("IF")
+                && words.get(target_idx + 1).map(String::as_str) == Some("EXISTS")
+            {
+                target_idx += 2;
+            }
+            if let Some(next) = words.get(target_idx).map(String::as_str)
+                && !matches!(
+                    next,
+                    "CONSTRAINT"
+                        | "PRIMARY"
+                        | "FOREIGN"
+                        | "INDEX"
+                        | "KEY"
+                        | "CHECK"
+                        | "PARTITION"
+                        | "NOT"
+                        | "DEFAULT"
+                        | "EXPRESSION"
+                        | "IDENTITY"
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_alter_table_add_not_null_without_default(words: &[String]) -> bool {
+    if words.first().map(String::as_str) != Some("ALTER")
+        || words.get(1).map(String::as_str) != Some("TABLE")
+    {
+        return false;
+    }
+    if words.iter().any(|w| w == "DEFAULT") {
+        return false;
+    }
+    let has_add_column = contains_subsequence(words, &["ADD", "COLUMN"])
+        || (3..words.len()).any(|idx| {
+            words[idx] == "ADD"
+                && words.get(idx + 1).map(String::as_str).is_some_and(|next| {
+                    !matches!(
+                        next,
+                        "CONSTRAINT"
+                            | "PRIMARY"
+                            | "UNIQUE"
+                            | "FOREIGN"
+                            | "CHECK"
+                            | "INDEX"
+                            | "KEY"
+                            | "PARTITION"
+                    )
+                })
+        });
+    if !has_add_column {
+        return false;
+    }
+    words.windows(2).enumerate().any(|(idx, win)| {
+        win[0] == "NOT"
+            && win[1] == "NULL"
+            && idx
+                .checked_sub(1)
+                .and_then(|p| words.get(p))
+                .map(String::as_str)
+                != Some("IS")
+    })
+}
+
 fn lint_data_and_alter_rules(
     stmt: &SqlStatement,
     words: &[String],
@@ -476,13 +624,8 @@ fn lint_data_and_alter_rules(
     second_word: Option<&str>,
     report: &mut LintReport,
 ) {
-    // DDL005: ALTER TABLE ... ADD COLUMN ... NOT NULL without DEFAULT
-    if first_word == Some("ALTER")
-        && second_word == Some("TABLE")
-        && contains_subsequence(words, &["ADD", "COLUMN"])
-        && contains_subsequence(words, &["NOT", "NULL"])
-        && !words.iter().any(|w| w == "DEFAULT")
-    {
+    // DDL005: ALTER TABLE ... ADD [COLUMN] ... NOT NULL without DEFAULT
+    if is_alter_table_add_not_null_without_default(words) {
         report.push(LintIssue {
             rule_id: "DDL005".to_string(),
             severity: LintSeverity::Warning,
@@ -646,5 +789,89 @@ mod tests {
         assert!(ids.contains(&"SCRAM003"));
         assert_eq!(rep.error_count, 1);
         assert_eq!(rep.warning_count, 2);
+    }
+
+    #[test]
+    fn test_dollar_quoted_functions_do_not_split_or_trigger_false_positives() {
+        let sql = "\
+CREATE OR REPLACE FUNCTION cleanup_temp() RETURNS void AS $$
+BEGIN
+    DELETE FROM temp_sessions;
+    DROP TABLE IF EXISTS temp_scratch;
+    TRUNCATE temp_cache;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION tagged_fn() RETURNS void AS $fn$
+BEGIN
+    UPDATE counters SET hits = 0;
+    CREATE INDEX idx_ignored ON counters(hits);
+END;
+$fn$ LANGUAGE plpgsql;
+
+DROP TABLE actual_target;
+";
+        let stmts = split_sql_statements(sql);
+        assert_eq!(stmts.len(), 3, "expected 3 statements, got {}", stmts.len());
+        assert_eq!(stmts[2].start_line, 16);
+
+        let rep = lint_sql(sql, LintDialect::Postgres);
+        assert_eq!(rep.issues.len(), 1, "expected only 1 issue, got {:?}", rep.issues);
+        assert_eq!(rep.issues[0].rule_id, "DDL001");
+        assert_eq!(rep.issues[0].line, 16);
+    }
+
+    #[test]
+    fn test_alter_table_without_column_keyword_ddl003_and_ddl005() {
+        let risky = "
+            ALTER TABLE users DROP legacy_col;
+            ALTER TABLE users DROP IF EXISTS older_col;
+            ALTER TABLE users ADD required_col TEXT NOT NULL;
+        ";
+        let rep = lint_sql(risky, LintDialect::Postgres);
+        let ids: Vec<&str> = rep.issues.iter().map(|i| i.rule_id.as_str()).collect();
+        assert_eq!(ids, vec!["DDL003", "DDL003", "DDL005"]);
+
+        let safe = "
+            ALTER TABLE users DROP CONSTRAINT fk_org;
+            ALTER TABLE users ALTER COLUMN bio DROP NOT NULL;
+            ALTER TABLE users ALTER bio DROP DEFAULT;
+            ALTER TABLE users ADD CONSTRAINT chk_email CHECK (email IS NOT NULL);
+            ALTER TABLE users ADD status TEXT NOT NULL DEFAULT 'active';
+        ";
+        let rep_safe = lint_sql(safe, LintDialect::Postgres);
+        assert!(
+            rep_safe.issues.is_empty(),
+            "expected no issues, got {:?}",
+            rep_safe.issues
+        );
+    }
+
+    #[test]
+    fn test_inline_parsql_ignore_suppression() {
+        let sql = "\
+-- parsql:ignore DDL001
+DROP TABLE temp_a;
+DROP TABLE temp_b; -- parsql:ignore DDL001
+-- parsql:ignore DDL001, DDL004
+CREATE INDEX idx_users_email ON users(email);
+ALTER TABLE users -- parsql:ignore DDL003
+    DROP legacy;
+-- parsql:ignore DDL001
+
+DROP TABLE not_ignored_after_blank;
+DROP TABLE also_not_ignored;
+";
+        let rep = lint_sql(sql, LintDialect::Postgres);
+        assert_eq!(
+            rep.issues.len(),
+            2,
+            "expected 2 unignored issues, got {:?}",
+            rep.issues
+        );
+        assert_eq!(rep.issues[0].rule_id, "DDL001");
+        assert_eq!(rep.issues[0].line, 10);
+        assert_eq!(rep.issues[1].rule_id, "DDL001");
+        assert_eq!(rep.issues[1].line, 11);
     }
 }

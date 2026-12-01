@@ -3,6 +3,7 @@ name = "parsql-migrations"
 authors.workspace = true
 description = "Migration engine, DDL linter, schema introspector, and async/sync runners for parsql."
 edition.workspace = true
+rust-version.workspace = true
 categories.workspace = true
 keywords.workspace = true
 repository.workspace = true

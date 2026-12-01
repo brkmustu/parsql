@@ -1,6 +1,7 @@
 //! Schema introspection command implementation.
 
 use crate::config::Config;
+use crate::{normalize_path_str, JsonDiagnostic, JsonReport, OutputFormat};
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use parsql_migrations::{introspect_from_migrations, DatabaseSchema, MigrationEngine};
@@ -150,7 +151,133 @@ pub fn handle_dump_from(
 
 /// Checks the live database schema against a saved JSON snapshot, failing if any drift is detected.
 pub fn handle_check(database_url: &str, config: &Config, file_path: &str) -> Result<()> {
-    handle_check_from(&SchemaSource::Live(database_url.to_string()), config, file_path)
+    handle_check_from(
+        &SchemaSource::Live(database_url.to_string()),
+        config,
+        file_path,
+        OutputFormat::Text,
+    )
+}
+
+/// Builds the machine-readable JSON report for `parsql schema check --format json`.
+pub fn build_schema_check_json_report(
+    source: &SchemaSource,
+    config: &Config,
+    file_path: &str,
+) -> JsonReport {
+    let norm_file = Some(normalize_path_str(Path::new(file_path)));
+
+    let raw = match fs::read_to_string(file_path) {
+        Ok(s) => s,
+        Err(err) => {
+            return JsonReport::new(
+                "schema check",
+                false,
+                vec![JsonDiagnostic {
+                    code: "SCHEMA_SNAPSHOT_READ".to_string(),
+                    severity: "error",
+                    file: norm_file,
+                    line: None,
+                    message: format!("Failed to read schema snapshot '{file_path}': {err}"),
+                }],
+            );
+        }
+    };
+
+    let expected: DatabaseSchema = match serde_json::from_str(&raw) {
+        Ok(s) => s,
+        Err(err) => {
+            return JsonReport::new(
+                "schema check",
+                false,
+                vec![JsonDiagnostic {
+                    code: "SCHEMA_SNAPSHOT_PARSE".to_string(),
+                    severity: "error",
+                    file: norm_file,
+                    line: None,
+                    message: format!("Failed to parse schema snapshot '{file_path}': {err}"),
+                }],
+            );
+        }
+    };
+
+    let actual = match load_schema_from_source(source, config) {
+        Ok(s) => s,
+        Err(err) => {
+            return JsonReport::new(
+                "schema check",
+                false,
+                vec![JsonDiagnostic {
+                    code: "SCHEMA_LOAD_ERROR".to_string(),
+                    severity: "error",
+                    file: norm_file,
+                    line: None,
+                    message: err.to_string(),
+                }],
+            );
+        }
+    };
+
+    let diff = actual.diff(&expected);
+    let mut diagnostics = Vec::new();
+    if let Some((ref actual_dialect, ref expected_dialect)) = diff.dialect_mismatch {
+        diagnostics.push(JsonDiagnostic {
+            code: "SCHEMA_DIALECT".to_string(),
+            severity: "error",
+            file: norm_file.clone(),
+            line: None,
+            message: format!(
+                "Dialect mismatch: live='{actual_dialect}', snapshot='{expected_dialect}'"
+            ),
+        });
+    }
+    for tbl in &diff.missing_tables {
+        diagnostics.push(JsonDiagnostic {
+            code: "SCHEMA_MISSING_TABLE".to_string(),
+            severity: "error",
+            file: norm_file.clone(),
+            line: None,
+            message: format!("Missing table in live DB: {tbl}"),
+        });
+    }
+    for tbl in &diff.extra_tables {
+        diagnostics.push(JsonDiagnostic {
+            code: "SCHEMA_EXTRA_TABLE".to_string(),
+            severity: "error",
+            file: norm_file.clone(),
+            line: None,
+            message: format!("Extra table in live DB: {tbl}"),
+        });
+    }
+    for c in &diff.column_diffs {
+        diagnostics.push(JsonDiagnostic {
+            code: "SCHEMA_COLUMN_DIFF".to_string(),
+            severity: "error",
+            file: norm_file.clone(),
+            line: None,
+            message: format!("Column diff: {c}"),
+        });
+    }
+    for idx in &diff.index_diffs {
+        diagnostics.push(JsonDiagnostic {
+            code: "SCHEMA_INDEX_DIFF".to_string(),
+            severity: "error",
+            file: norm_file.clone(),
+            line: None,
+            message: format!("Index diff: {idx}"),
+        });
+    }
+    for fk in &diff.fk_diffs {
+        diagnostics.push(JsonDiagnostic {
+            code: "SCHEMA_FK_DIFF".to_string(),
+            severity: "error",
+            file: norm_file.clone(),
+            line: None,
+            message: format!("Foreign key diff: {fk}"),
+        });
+    }
+
+    JsonReport::new("schema check", diff.is_empty(), diagnostics)
 }
 
 /// Checks a live database or offline migrations against a saved JSON snapshot, exiting non-zero
@@ -159,7 +286,17 @@ pub fn handle_check_from(
     source: &SchemaSource,
     config: &Config,
     file_path: &str,
+    format: OutputFormat,
 ) -> Result<()> {
+    if format == OutputFormat::Json {
+        let report = build_schema_check_json_report(source, config, file_path);
+        println!("{}", serde_json::to_string(&report)?);
+        if !report.ok {
+            bail!("Schema drift detected against '{file_path}'");
+        }
+        return Ok(());
+    }
+
     let raw = fs::read_to_string(file_path)
         .with_context(|| format!("Failed to read schema snapshot '{file_path}'"))?;
     let expected: DatabaseSchema = serde_json::from_str(&raw)
@@ -240,14 +377,14 @@ mod tests {
             dialect: "postgresql".to_string(),
         };
         handle_dump_from(&src, &cfg, snap_str).unwrap();
-        handle_check_from(&src, &cfg, snap_str).unwrap();
+        handle_check_from(&src, &cfg, snap_str, OutputFormat::Text).unwrap();
 
         fs::write(
             mig_dir.join("002_add_role.up.sql"),
             "ALTER TABLE accounts ADD COLUMN role TEXT NOT NULL DEFAULT 'member';",
         )
         .unwrap();
-        let err = handle_check_from(&src, &cfg, snap_str).unwrap_err();
+        let err = handle_check_from(&src, &cfg, snap_str, OutputFormat::Text).unwrap_err();
         assert!(err.to_string().contains("Schema drift detected"));
 
         // Offline SQLite migrations check
@@ -264,6 +401,6 @@ mod tests {
             dialect: "sqlite".to_string(),
         };
         handle_dump_from(&sq_src, &cfg, sq_snap.to_str().unwrap()).unwrap();
-        handle_check_from(&sq_src, &cfg, sq_snap.to_str().unwrap()).unwrap();
+        handle_check_from(&sq_src, &cfg, sq_snap.to_str().unwrap(), OutputFormat::Text).unwrap();
     }
 }

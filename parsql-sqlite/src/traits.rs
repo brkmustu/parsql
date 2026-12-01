@@ -27,6 +27,15 @@ pub trait CrudOps {
     where
         T: SqlInsert<Sqlite> + SqlParams<dyn ToSql + 'p>;
 
+    /// Inserts multiple records in chunked multi-row `INSERT ... RETURNING` batches and decodes
+    /// all returned rows.
+    ///
+    /// Requires `#[returning("...")]` on `T`'s `#[derive(Insertable)]`.
+    fn insert_many_returning<'p, T, R>(&self, entities: &'p [T]) -> ParsqlResult<Vec<R>>
+    where
+        T: SqlInsert<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        R: for<'a> FromRow<Row<'a>, Error = ParsqlError>;
+
     /// Updates records and returns the number of affected rows.
     fn update<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
     where
@@ -102,6 +111,12 @@ pub trait CrudOps {
     /// Executes a static query and decodes an optional scalar (`P::Result`) from the first column
     /// of the first row.
     fn fetch_scalar_opt<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: FromSql;
+
+    /// Executes a static query and decodes the first column of all matching rows into `Vec<P::Result>`.
+    fn fetch_scalars<'p, P>(&self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
     where
         P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
         P::Result: FromSql;

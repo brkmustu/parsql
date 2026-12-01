@@ -1,3 +1,39 @@
+//! # parsql
+//!
+//! Cohesive, zero-overhead SQL micro-CRUD, compile-time tenant/user isolation,
+//! migration engine, and MCP toolkit for Rust (`v0.6.1`, MSRV `1.88`).
+//!
+//! ## Core Capabilities
+//!
+//! - **Zero-Escape `#[scope]` & `[scope.tables]` Isolation:** Enforce row-level
+//!   tenant/user predicates across `Queryable`, `Updateable`, `Deletable`,
+//!   `Filterable`, and inline `sql_query!` / `sql_exec!` during `cargo check`.
+//! - **Micro-CRUD & Dynamic Filters:** `FromRow`, `Insertable`, `Queryable`,
+//!   `Updateable`, `Deletable`, `Filterable` (including `#[keyset(...)]` cursor
+//!   pagination and `CursorPage<T>`), `insert_many_returning`, and
+//!   `fetch_scalars` / `tx_fetch_scalars`.
+//! - **Backends (via feature flags):** `sqlite`, `sqlite-async`, `postgres`,
+//!   `tokio-postgres` (`CachedClient`), `deadpool-postgres` (`PoolClient`),
+//!   and `scramdb` / `scramdb-pool`.
+//! - **Migrations & Schema Check:** `migrations-*` features and opt-in
+//!   `schema-check` / `schema-check-live`.
+//!
+//! ## Quick Start
+//!
+//! ```rust,ignore
+//! use parsql::sqlite::prelude::*;
+//!
+//! let row_id: i64 = conn.fetch_scalar(&sql_query!(
+//!     scoped("user_id") "SELECT id FROM items WHERE id = :id AND user_id = :user_id" => i64,
+//!     id = 1_i64,
+//!     user_id = 42_i64,
+//! ))?;
+//! ```
+//!
+//! For single-backend projects import `parsql::prelude::*`, or select a
+//! specific backend namespace such as `parsql::sqlite::prelude::*`,
+//! `parsql::postgres::prelude::*`, or `parsql::scramdb::prelude::*`.
+
 pub use parsql_core;
 pub use parsql_core as core;
 

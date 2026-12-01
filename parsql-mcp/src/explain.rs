@@ -34,25 +34,28 @@ pub fn validate_read_only_select(sql: &str) -> Result<String> {
         anyhow::bail!("Stacked SQL statements are not permitted");
     }
 
-    for tok in &tokens {
-        if matches!(
-            tok.as_str(),
-            "INSERT"
-                | "UPDATE"
-                | "DELETE"
-                | "DROP"
-                | "ALTER"
-                | "TRUNCATE"
-                | "CREATE"
-                | "GRANT"
-                | "REVOKE"
-                | "COPY"
-                | "MERGE"
-                | "REPLACE"
-                | "ATTACH"
-                | "DETACH"
-                | "PRAGMA"
-        ) {
+    for (idx, tok) in tokens.iter().enumerate() {
+        let is_replace_dml =
+            tok == "REPLACE" && tokens.get(idx + 1).map(String::as_str) == Some("INTO");
+        if is_replace_dml
+            || matches!(
+                tok.as_str(),
+                "INSERT"
+                    | "UPDATE"
+                    | "DELETE"
+                    | "DROP"
+                    | "ALTER"
+                    | "TRUNCATE"
+                    | "CREATE"
+                    | "GRANT"
+                    | "REVOKE"
+                    | "COPY"
+                    | "MERGE"
+                    | "ATTACH"
+                    | "DETACH"
+                    | "PRAGMA"
+            )
+        {
             anyhow::bail!("Mutating or privileged keyword '{tok}' is not permitted in explain_query");
         }
     }
@@ -71,7 +74,10 @@ pub fn explain_query(database_url: &str, sql: &str, analyze: bool) -> Result<Val
 
 #[cfg(feature = "sqlite")]
 fn explain_sqlite(database_url: &str, sql: &str) -> Result<Value> {
-    let db_path = database_url.strip_prefix("sqlite:").unwrap_or(database_url);
+    let db_path = database_url
+        .strip_prefix("sqlite://")
+        .or_else(|| database_url.strip_prefix("sqlite:"))
+        .unwrap_or(database_url);
     let conn = rusqlite::Connection::open(db_path)?;
     conn.execute_batch("PRAGMA query_only = ON;")?;
     let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
@@ -127,7 +133,7 @@ fn explain_postgres(database_url: &str, sql: &str, analyze: bool) -> Result<Valu
     }
 
     let mut client = parsql_migrations::tls::connect_postgres_sync(database_url)?;
-    client.batch_execute("BEGIN READ ONLY")?;
+    client.batch_execute("BEGIN READ ONLY; SET LOCAL statement_timeout = '5000ms';")?;
 
     let explain_sql = if analyze {
         format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")
@@ -162,9 +168,12 @@ fn explain_postgres(database_url: &str, sql: &str, analyze: bool) -> Result<Valu
                 "plan": text_rows
             }))
         }
-        Err(_) => {
+        Err(err) => {
+            if !should_fallback_from_format_json(&err) {
+                return Err(err.into());
+            }
             // Fallback to plain EXPLAIN [ANALYZE] text if FORMAT JSON is unsupported on a proxy/engine
-            client.batch_execute("BEGIN READ ONLY")?;
+            client.batch_execute("BEGIN READ ONLY; SET LOCAL statement_timeout = '5000ms';")?;
             let fallback_sql = if analyze {
                 format!("EXPLAIN ANALYZE {sql}")
             } else {
@@ -185,6 +194,26 @@ fn explain_postgres(database_url: &str, sql: &str, analyze: bool) -> Result<Valu
             }))
         }
     }
+}
+
+#[cfg(feature = "postgres")]
+fn should_fallback_from_format_json(err: &postgres::Error) -> bool {
+    if let Some(db) = err.as_db_error() {
+        is_format_json_unsupported(Some(db.code().code()), db.message())
+    } else {
+        is_format_json_unsupported(None, &err.to_string())
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn is_format_json_unsupported(sqlstate: Option<&str>, message: &str) -> bool {
+    // Never retry QUERY_CANCELED / statement_timeout or other execution errors.
+    if sqlstate == Some("57014") {
+        return false;
+    }
+    let msg_lower = message.to_ascii_lowercase();
+    let mentions_format_json = msg_lower.contains("format") || msg_lower.contains("json");
+    matches!(sqlstate, Some("42601" | "0A000")) || mentions_format_json
 }
 
 #[cfg(not(feature = "postgres"))]
@@ -252,4 +281,39 @@ fn strip_comments_and_strings(sql: &str) -> String {
     }
 
     out
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod tests {
+    use super::is_format_json_unsupported;
+
+    #[test]
+    fn fallback_decision_rejects_timeout_and_non_format_errors() {
+        assert!(!is_format_json_unsupported(
+            Some("57014"),
+            "canceling statement due to statement timeout"
+        ));
+        assert!(!is_format_json_unsupported(
+            Some("57014"),
+            "canceling json query due to statement timeout"
+        ));
+        assert!(!is_format_json_unsupported(
+            Some("42P01"),
+            "relation \"missing\" does not exist"
+        ));
+        assert!(!is_format_json_unsupported(None, "connection closed"));
+
+        assert!(is_format_json_unsupported(
+            Some("42601"),
+            "syntax error at or near \"FORMAT\""
+        ));
+        assert!(is_format_json_unsupported(
+            Some("0A000"),
+            "EXPLAIN option FORMAT JSON is not supported"
+        ));
+        assert!(is_format_json_unsupported(
+            None,
+            "unsupported EXPLAIN FORMAT JSON option"
+        ));
+    }
 }

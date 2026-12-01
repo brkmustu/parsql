@@ -81,6 +81,109 @@ impl fmt::Display for SchemaDiff {
     }
 }
 
+/// Normalizes a raw SQL column type string (e.g. from `PostgreSQL` DDL) to a canonical
+/// lowercase `information_schema`-compatible type name.
+///
+/// Maps common `PostgreSQL` DDL aliases (`bigserial`, `int8`, `serial`, `int4`, `int`,
+/// `smallserial`, `int2`, `varchar(...)`, `char(...)`, `timestamptz`, `timetz`, `bool`,
+/// `float4`, `float8`, `decimal(...)`, `numeric(...)`) while preserving canonical types such
+/// as `bytea`, `uuid`, `json`, `jsonb`, `text`, and `date` in lowercase.
+#[must_use]
+pub fn normalize_sql_type(raw: &str) -> String {
+    let collapsed = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if collapsed.is_empty() {
+        return String::new();
+    }
+
+    if let Some(inner) = collapsed.strip_suffix("[]") {
+        let base = normalize_sql_type(inner.trim_end());
+        return format!("{base}[]");
+    }
+
+    if let Some(open) = collapsed.find('(')
+        && let Some(rel_close) = collapsed[open + 1..].find(')')
+    {
+        let close = open + 1 + rel_close;
+        let head = collapsed[..open].trim();
+        let tail = collapsed[close + 1..].trim();
+        let mapped = match (head, tail) {
+            ("varchar" | "character varying", "") => Some("character varying"),
+            ("char" | "character", "") => Some("character"),
+            ("decimal" | "numeric", "") => Some("numeric"),
+            ("timestamptz", "") | ("timestamp", "with time zone") => {
+                Some("timestamp with time zone")
+            }
+            ("timetz", "") | ("time", "with time zone") => Some("time with time zone"),
+            ("int" | "int4" | "integer" | "serial" | "serial4", "") => Some("integer"),
+            ("int8" | "bigint" | "bigserial" | "serial8", "") => Some("bigint"),
+            ("int2" | "smallint" | "smallserial" | "serial2", "") => Some("smallint"),
+            _ => None,
+        };
+        if let Some(canonical) = mapped {
+            return canonical.to_string();
+        }
+        return collapsed;
+    }
+
+    match collapsed.as_str() {
+        "bigserial" | "serial8" | "int8" => "bigint".to_string(),
+        "serial" | "serial4" | "int4" | "int" => "integer".to_string(),
+        "smallserial" | "serial2" | "int2" => "smallint".to_string(),
+        "varchar" | "character varying" => "character varying".to_string(),
+        "char" | "character" => "character".to_string(),
+        "timestamptz" => "timestamp with time zone".to_string(),
+        "timetz" => "time with time zone".to_string(),
+        "bool" => "boolean".to_string(),
+        "float4" => "real".to_string(),
+        "float8" => "double precision".to_string(),
+        "decimal" | "numeric" => "numeric".to_string(),
+        _ => collapsed,
+    }
+}
+
+fn default_schema_for_diff(
+    live: &DatabaseSchema,
+    expected: &DatabaseSchema,
+) -> Option<&'static str> {
+    let uses_schemas = live
+        .tables
+        .iter()
+        .chain(expected.tables.iter())
+        .any(|t| !t.schema.trim().is_empty());
+    if !uses_schemas {
+        return None;
+    }
+    if live.dialect.eq_ignore_ascii_case("sqlite")
+        && expected.dialect.eq_ignore_ascii_case("sqlite")
+    {
+        Some("main")
+    } else {
+        Some("public")
+    }
+}
+
+fn diff_table_key(table: &TableSchema, default_schema: Option<&str>) -> (String, String) {
+    let schema = if table.schema.trim().is_empty() {
+        default_schema.unwrap_or("").to_ascii_lowercase()
+    } else {
+        table.schema.trim().to_ascii_lowercase()
+    };
+    (schema, table.name.trim().to_ascii_lowercase())
+}
+
+fn display_table_name(table: &TableSchema) -> String {
+    let schema = table.schema.trim();
+    if schema.is_empty() {
+        table.name.clone()
+    } else {
+        format!("{schema}.{}", table.name)
+    }
+}
+
 impl DatabaseSchema {
     /// Compares `self` (live database schema) against an `expected` snapshot, returning [`SchemaDiff`].
     #[must_use]
@@ -90,25 +193,26 @@ impl DatabaseSchema {
             diff.dialect_mismatch = Some((self.dialect.clone(), expected.dialect.clone()));
         }
 
-        let live_tables: BTreeMap<String, &TableSchema> = self
+        let default_schema = default_schema_for_diff(self, expected);
+        let live_tables: BTreeMap<(String, String), &TableSchema> = self
             .tables
             .iter()
-            .map(|t| (t.name.to_ascii_lowercase(), t))
+            .map(|t| (diff_table_key(t, default_schema), t))
             .collect();
-        let expected_tables: BTreeMap<String, &TableSchema> = expected
+        let expected_tables: BTreeMap<(String, String), &TableSchema> = expected
             .tables
             .iter()
-            .map(|t| (t.name.to_ascii_lowercase(), t))
+            .map(|t| (diff_table_key(t, default_schema), t))
             .collect();
 
         for (key, exp_tbl) in &expected_tables {
             if !live_tables.contains_key(key) {
-                diff.missing_tables.push(exp_tbl.name.clone());
+                diff.missing_tables.push(display_table_name(exp_tbl));
             }
         }
         for (key, live_tbl) in &live_tables {
             if !expected_tables.contains_key(key) {
-                diff.extra_tables.push(live_tbl.name.clone());
+                diff.extra_tables.push(display_table_name(live_tbl));
             }
         }
 
@@ -126,6 +230,8 @@ impl DatabaseSchema {
 }
 
 fn diff_table_columns(diff: &mut SchemaDiff, live: &TableSchema, expected: &TableSchema) {
+    let exp_name = display_table_name(expected);
+    let live_name = display_table_name(live);
     let live_cols: BTreeMap<String, &ColumnSchema> = live
         .columns
         .iter()
@@ -141,24 +247,26 @@ fn diff_table_columns(diff: &mut SchemaDiff, live: &TableSchema, expected: &Tabl
         match live_cols.get(key) {
             None => diff
                 .column_diffs
-                .push(format!("{}.{}: missing in live DB", expected.name, exp_c.name)),
+                .push(format!("{exp_name}.{}: missing in live DB", exp_c.name)),
             Some(live_c) => {
-                if !live_c.data_type.eq_ignore_ascii_case(&exp_c.data_type) {
+                let live_ty = normalize_sql_type(&live_c.data_type);
+                let exp_ty = normalize_sql_type(&exp_c.data_type);
+                if live_ty != exp_ty {
                     diff.column_diffs.push(format!(
-                        "{}.{}: type live='{}' != snapshot='{}'",
-                        expected.name, exp_c.name, live_c.data_type, exp_c.data_type
+                        "{exp_name}.{}: type live='{}' != snapshot='{}'",
+                        exp_c.name, live_c.data_type, exp_c.data_type
                     ));
                 }
                 if live_c.nullable != exp_c.nullable {
                     diff.column_diffs.push(format!(
-                        "{}.{}: nullable live={} != snapshot={}",
-                        expected.name, exp_c.name, live_c.nullable, exp_c.nullable
+                        "{exp_name}.{}: nullable live={} != snapshot={}",
+                        exp_c.name, live_c.nullable, exp_c.nullable
                     ));
                 }
                 if live_c.is_primary_key != exp_c.is_primary_key {
                     diff.column_diffs.push(format!(
-                        "{}.{}: pk live={} != snapshot={}",
-                        expected.name, exp_c.name, live_c.is_primary_key, exp_c.is_primary_key
+                        "{exp_name}.{}: pk live={} != snapshot={}",
+                        exp_c.name, live_c.is_primary_key, exp_c.is_primary_key
                     ));
                 }
             }
@@ -168,12 +276,14 @@ fn diff_table_columns(diff: &mut SchemaDiff, live: &TableSchema, expected: &Tabl
         if !exp_cols.contains_key(key) {
             diff
                 .column_diffs
-                .push(format!("{}.{}: extra in live DB", live.name, live_c.name));
+                .push(format!("{live_name}.{}: extra in live DB", live_c.name));
         }
     }
 }
 
 fn diff_table_indexes(diff: &mut SchemaDiff, live: &TableSchema, expected: &TableSchema) {
+    let exp_name = display_table_name(expected);
+    let live_name = display_table_name(live);
     let live_idx: BTreeMap<String, &IndexSchema> = live
         .indexes
         .iter()
@@ -189,12 +299,12 @@ fn diff_table_indexes(diff: &mut SchemaDiff, live: &TableSchema, expected: &Tabl
         match live_idx.get(key) {
             None => diff
                 .index_diffs
-                .push(format!("{}.{}: missing index in live DB", expected.name, exp_i.name)),
+                .push(format!("{exp_name}.{}: missing index in live DB", exp_i.name)),
             Some(live_i) => {
                 if live_i.is_unique != exp_i.is_unique || live_i.columns != exp_i.columns {
                     diff.index_diffs.push(format!(
-                        "{}.{}: definition mismatch",
-                        expected.name, exp_i.name
+                        "{exp_name}.{}: definition mismatch",
+                        exp_i.name
                     ));
                 }
             }
@@ -204,25 +314,27 @@ fn diff_table_indexes(diff: &mut SchemaDiff, live: &TableSchema, expected: &Tabl
         if !exp_idx.contains_key(key) {
             diff
                 .index_diffs
-                .push(format!("{}.{}: extra index in live DB", live.name, live_i.name));
+                .push(format!("{live_name}.{}: extra index in live DB", live_i.name));
         }
     }
 }
 
 fn diff_table_fks(diff: &mut SchemaDiff, live: &TableSchema, expected: &TableSchema) {
+    let exp_name = display_table_name(expected);
+    let live_name = display_table_name(live);
     for exp_fk in &expected.foreign_keys {
         if !live.foreign_keys.contains(exp_fk) {
             diff.fk_diffs.push(format!(
-                "{}.{} -> {}.{}: missing foreign key in live DB",
-                expected.name, exp_fk.column, exp_fk.referenced_table, exp_fk.referenced_column
+                "{exp_name}.{} -> {}.{}: missing foreign key in live DB",
+                exp_fk.column, exp_fk.referenced_table, exp_fk.referenced_column
             ));
         }
     }
     for live_fk in &live.foreign_keys {
         if !expected.foreign_keys.contains(live_fk) {
             diff.fk_diffs.push(format!(
-                "{}.{} -> {}.{}: extra foreign key in live DB",
-                live.name, live_fk.column, live_fk.referenced_table, live_fk.referenced_column
+                "{live_name}.{} -> {}.{}: extra foreign key in live DB",
+                live_fk.column, live_fk.referenced_table, live_fk.referenced_column
             ));
         }
     }
@@ -655,5 +767,171 @@ mod tests {
         let diff = schema.diff(&modified);
         assert!(!diff.is_empty());
         assert_eq!(diff.column_diffs.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::*;
+    use crate::ddl_schema::parse_ddl_schema;
+
+    fn col(name: &str, data_type: &str, nullable: bool, pk: bool) -> ColumnSchema {
+        ColumnSchema {
+            name: name.to_string(),
+            data_type: data_type.to_string(),
+            nullable,
+            default_value: None,
+            is_primary_key: pk,
+        }
+    }
+
+    #[test]
+    fn test_diff_multi_schema_isolation_auth_vs_public_users() {
+        let live = DatabaseSchema {
+            schema_version: 1,
+            dialect: "postgresql".to_string(),
+            tables: vec![
+                TableSchema {
+                    schema: "auth".to_string(),
+                    name: "users".to_string(),
+                    columns: vec![
+                        col("id", "uuid", false, true),
+                        col("aud", "text", false, false),
+                    ],
+                    indexes: vec![],
+                    foreign_keys: vec![],
+                },
+                TableSchema {
+                    schema: "public".to_string(),
+                    name: "users".to_string(),
+                    columns: vec![
+                        col("id", "bigint", false, true),
+                        col("display_name", "text", false, false),
+                    ],
+                    indexes: vec![],
+                    foreign_keys: vec![],
+                },
+            ],
+        };
+
+        let expected_match = live.clone();
+        assert!(live.diff(&expected_match).is_empty());
+
+        // Differing column inside auth.users only must not collide with public.users
+        let mut expected_changed = live.clone();
+        expected_changed.tables[0].columns.push(col("role", "text", true, false));
+        let diff = live.diff(&expected_changed);
+        assert_eq!(diff.missing_tables, Vec::<String>::new());
+        assert_eq!(diff.extra_tables, Vec::<String>::new());
+        assert_eq!(diff.column_diffs.len(), 1);
+        assert!(
+            diff.column_diffs[0].starts_with("auth.users.role:"),
+            "got: {:?}",
+            diff.column_diffs
+        );
+
+        // Unqualified table (schema: "") defaults to "public" when schemas are present,
+        // matching public.users and flagging auth.users as extra instead of colliding.
+        let expected_unqualified_public = DatabaseSchema {
+            schema_version: 1,
+            dialect: "postgresql".to_string(),
+            tables: vec![TableSchema {
+                schema: String::new(),
+                name: "users".to_string(),
+                columns: vec![
+                    col("id", "bigint", false, true),
+                    col("display_name", "text", false, false),
+                ],
+                indexes: vec![],
+                foreign_keys: vec![],
+            }],
+        };
+        let diff_unqual = live.diff(&expected_unqualified_public);
+        assert_eq!(diff_unqual.missing_tables, Vec::<String>::new());
+        assert_eq!(diff_unqual.extra_tables, vec!["auth.users".to_string()]);
+        assert_eq!(diff_unqual.column_diffs, Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_normalize_sql_type_and_pg_ddl_vs_information_schema_zero_drift() {
+        assert_eq!(normalize_sql_type("BIGSERIAL"), "bigint");
+        assert_eq!(normalize_sql_type("int8"), "bigint");
+        assert_eq!(normalize_sql_type("SERIAL"), "integer");
+        assert_eq!(normalize_sql_type("INT4"), "integer");
+        assert_eq!(normalize_sql_type("INT"), "integer");
+        assert_eq!(normalize_sql_type("SMALLSERIAL"), "smallint");
+        assert_eq!(normalize_sql_type("int2"), "smallint");
+        assert_eq!(normalize_sql_type("VARCHAR(255)"), "character varying");
+        assert_eq!(normalize_sql_type("varchar"), "character varying");
+        assert_eq!(normalize_sql_type("CHAR(16)"), "character");
+        assert_eq!(normalize_sql_type("char"), "character");
+        assert_eq!(normalize_sql_type("TIMESTAMPTZ"), "timestamp with time zone");
+        assert_eq!(normalize_sql_type("timetz"), "time with time zone");
+        assert_eq!(normalize_sql_type("BOOL"), "boolean");
+        assert_eq!(normalize_sql_type("float4"), "real");
+        assert_eq!(normalize_sql_type("float8"), "double precision");
+        assert_eq!(normalize_sql_type("DECIMAL(10, 2)"), "numeric");
+        assert_eq!(normalize_sql_type("NUMERIC(12, 4)"), "numeric");
+        assert_eq!(normalize_sql_type("BYTEA"), "bytea");
+        assert_eq!(normalize_sql_type("UUID"), "uuid");
+        assert_eq!(normalize_sql_type("JSON"), "json");
+        assert_eq!(normalize_sql_type("JSONB"), "jsonb");
+        assert_eq!(normalize_sql_type("TEXT"), "text");
+        assert_eq!(normalize_sql_type("DATE"), "date");
+
+        let ddl = "
+            CREATE TABLE accounts (
+                id BIGSERIAL PRIMARY KEY,
+                email VARCHAR(255) NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL,
+                login_count INT4 NOT NULL,
+                active BOOL NOT NULL
+            );
+        ";
+        let from_ddl = parse_ddl_schema(ddl, "postgresql").unwrap();
+        let from_info_schema = DatabaseSchema {
+            schema_version: 1,
+            dialect: "postgresql".to_string(),
+            tables: vec![TableSchema {
+                schema: "public".to_string(),
+                name: "accounts".to_string(),
+                columns: vec![
+                    col("id", "bigint", false, true),
+                    col("email", "character varying", false, false),
+                    col("created_at", "timestamp with time zone", false, false),
+                    col("login_count", "integer", false, false),
+                    col("active", "boolean", false, false),
+                ],
+                indexes: vec![],
+                foreign_keys: vec![],
+            }],
+        };
+
+        let diff = from_info_schema.diff(&from_ddl);
+        assert!(diff.is_empty(), "expected zero drift, got:\n{diff}");
+
+        // Also verify diff() with an unnormalized legacy snapshot containing raw DDL types
+        let legacy_raw_snapshot = DatabaseSchema {
+            schema_version: 1,
+            dialect: "postgresql".to_string(),
+            tables: vec![TableSchema {
+                schema: "public".to_string(),
+                name: "accounts".to_string(),
+                columns: vec![
+                    col("id", "BIGSERIAL", false, true),
+                    col("email", "VARCHAR(255)", false, false),
+                    col("created_at", "TIMESTAMPTZ", false, false),
+                    col("login_count", "INT4", false, false),
+                    col("active", "BOOL", false, false),
+                ],
+                indexes: vec![],
+                foreign_keys: vec![],
+            }],
+        };
+        let legacy_diff = from_info_schema.diff(&legacy_raw_snapshot);
+        assert!(
+            legacy_diff.is_empty(),
+            "expected zero drift for raw DDL types, got:\n{legacy_diff}"
+        );
     }
 }

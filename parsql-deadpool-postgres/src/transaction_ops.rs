@@ -12,185 +12,10 @@ use tokio_postgres::{
     Row,
 };
 
-use crate::crud_ops::{
-    client_count, client_delete, client_execute, client_exists, client_fetch_all,
-    client_fetch_exists, client_fetch_optional, client_fetch_scalar, client_fetch_scalar_opt,
-    client_filter, client_insert, client_insert_many, client_insert_returning, client_select,
-    client_select_all, client_update, client_update_returning_opt, map_pg_err,
-};
+use crate::crud_ops::{impl_generic_client_crud_ops, map_pg_err};
 use crate::traits::CrudOps;
 
-#[async_trait::async_trait]
-impl CrudOps for Transaction<'_> {
-    async fn insert<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
-    where
-        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
-    {
-        client_insert(self, entity).await
-    }
-
-    async fn exec<'p, T>(&self, command: &'p T) -> ParsqlResult<u64>
-    where
-        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
-    {
-        client_execute(self, command).await
-    }
-
-    async fn insert_returning<'p, T, P>(&self, entity: &'p T) -> ParsqlResult<P>
-    where
-        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
-        P: for<'a> FromSql<'a> + Send + Sync,
-    {
-        client_insert_returning(self, entity).await
-    }
-
-    async fn insert_many<'p, T>(&self, entities: &'p [T]) -> ParsqlResult<u64>
-    where
-        T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
-    {
-        client_insert_many(self, entities).await
-    }
-
-    async fn update<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
-    where
-        T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
-    {
-        client_update(self, entity).await
-    }
-
-    async fn update_returning<'p, T>(&self, entity: &'p T) -> ParsqlResult<T::Result>
-    where
-        T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
-        T::Result: FromRow<Row, Error = ParsqlError> + Send,
-    {
-        self.update_returning_opt(entity)
-            .await?
-            .ok_or(ParsqlError::NotFound)
-    }
-
-    async fn update_returning_opt<'p, T>(&self, entity: &'p T) -> ParsqlResult<Option<T::Result>>
-    where
-        T: SqlQuery<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
-        T::Result: FromRow<Row, Error = ParsqlError> + Send,
-    {
-        client_update_returning_opt(self, entity).await
-    }
-
-    async fn update_optimistic<'p, T>(&self, entity: &'p T) -> ParsqlResult<()>
-    where
-        T: SqlCommand<Postgres> + UpdateParams<dyn ToSql + Sync + 'p> + Sync,
-    {
-        let affected = self.update(entity).await?;
-        ParsqlError::require_affected(
-            affected,
-            "optimistic lock conflict: row version mismatch or row not found",
-        )
-    }
-
-    async fn delete<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
-    where
-        T: SqlCommand<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
-    {
-        client_delete(self, entity).await
-    }
-
-    async fn fetch<'p, P>(&self, params: &'p P) -> ParsqlResult<P::Result>
-    where
-        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
-        P::Result: FromRow<Row, Error = ParsqlError> + Send,
-    {
-        self.fetch_optional(params)
-            .await?
-            .ok_or(ParsqlError::NotFound)
-    }
-
-    async fn fetch_optional<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
-    where
-        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
-        P::Result: FromRow<Row, Error = ParsqlError> + Send,
-    {
-        client_fetch_optional(self, params).await
-    }
-
-    async fn fetch_one_opt<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
-    where
-        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
-        P::Result: FromRow<Row, Error = ParsqlError> + Send,
-    {
-        client_fetch_optional(self, params).await
-    }
-
-    async fn fetch_all<'p, P>(&self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
-    where
-        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
-        P::Result: FromRow<Row, Error = ParsqlError> + Send,
-    {
-        client_fetch_all(self, params).await
-    }
-
-    async fn fetch_scalar<'p, P>(&self, params: &'p P) -> ParsqlResult<P::Result>
-    where
-        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
-        P::Result: for<'a> FromSql<'a> + Send,
-    {
-        client_fetch_scalar(self, params).await
-    }
-
-    async fn fetch_scalar_opt<'p, P>(&self, params: &'p P) -> ParsqlResult<Option<P::Result>>
-    where
-        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
-        P::Result: for<'a> FromSql<'a> + Send,
-    {
-        client_fetch_scalar_opt(self, params).await
-    }
-
-    async fn fetch_exists<'p, P>(&self, params: &'p P) -> ParsqlResult<bool>
-    where
-        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
-    {
-        client_fetch_exists(self, params).await
-    }
-
-    async fn filter<'p, Q>(&self, query: &'p Q) -> ParsqlResult<Vec<Q::Result>>
-    where
-        Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
-        Q::Result: FromRow<Row, Error = ParsqlError> + Send,
-    {
-        client_filter(self, query).await
-    }
-
-    async fn count<'p, Q>(&self, query: &'p Q) -> ParsqlResult<i64>
-    where
-        Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
-    {
-        client_count(self, query).await
-    }
-
-    async fn exists<'p, Q>(&self, query: &'p Q) -> ParsqlResult<bool>
-    where
-        Q: DynamicQuery<Postgres, dyn ToSql + Sync + 'p> + Sync,
-    {
-        client_exists(self, query).await
-    }
-
-    async fn select<'p, P, F, R>(&self, params: &'p P, to_model: F) -> ParsqlResult<R>
-    where
-        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
-        F: FnMut(&Row) -> ParsqlResult<R> + Send,
-        R: Send,
-    {
-        client_select(self, params, to_model).await
-    }
-
-    async fn select_all<'p, P, F, R>(&self, params: &'p P, to_model: F) -> ParsqlResult<Vec<R>>
-    where
-        P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
-        F: FnMut(&Row) -> ParsqlResult<R> + Send,
-        R: Send,
-    {
-        client_select_all(self, params, to_model).await
-    }
-}
+impl_generic_client_crud_ops!(Transaction<'_>);
 
 /// Begins a new `deadpool-postgres` transaction.
 pub async fn begin(client: &mut Client) -> ParsqlResult<Transaction<'_>> {
@@ -228,6 +53,18 @@ where
     T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
 {
     CrudOps::insert_many(tx, entities).await
+}
+
+/// Inserts multiple records with `RETURNING` within a transaction and decodes all returned rows.
+pub async fn tx_insert_many_returning<'p, T, R>(
+    tx: &Transaction<'_>,
+    entities: &'p [T],
+) -> ParsqlResult<Vec<R>>
+where
+    T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    R: FromRow<Row, Error = ParsqlError> + Send,
+{
+    CrudOps::insert_many_returning(tx, entities).await
 }
 
 /// Updates records within a transaction.
@@ -346,6 +183,18 @@ where
     P::Result: for<'a> FromSql<'a> + Send,
 {
     CrudOps::fetch_scalar_opt(tx, params).await
+}
+
+/// Fetches the first column of all matching rows into `Vec<P::Result>` within a transaction.
+pub async fn tx_fetch_scalars<'p, P>(
+    tx: &Transaction<'_>,
+    params: &'p P,
+) -> ParsqlResult<Vec<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: for<'a> FromSql<'a> + Send,
+{
+    CrudOps::fetch_scalars(tx, params).await
 }
 
 /// Returns `true` if a static query yields at least one row within a transaction.

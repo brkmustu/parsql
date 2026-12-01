@@ -158,6 +158,16 @@ impl AsyncSqlitePool {
         <Self as AsyncCrudOps>::insert_many(self, entities).await
     }
 
+    /// Inserts multiple records in chunked multi-row `INSERT ... RETURNING` batches and decodes
+    /// all returned rows.
+    pub async fn insert_many_returning<T, R>(&self, entities: Vec<T>) -> ParsqlResult<Vec<R>>
+    where
+        T: SqlInsert<Sqlite> + for<'a> SqlParams<dyn ToSql + 'a> + Send + 'static,
+        R: for<'a> FromRow<Row<'a>, Error = ParsqlError> + Send + 'static,
+    {
+        <Self as AsyncCrudOps>::insert_many_returning(self, entities).await
+    }
+
     /// Updates records and returns the number of affected rows.
     pub async fn update<T>(&self, entity: T) -> ParsqlResult<u64>
     where
@@ -256,6 +266,15 @@ impl AsyncSqlitePool {
         <Self as AsyncCrudOps>::fetch_scalar_opt(self, params).await
     }
 
+    /// Executes a static query and decodes the first column of all matching rows into `Vec<P::Result>`.
+    pub async fn fetch_scalars<P>(&self, params: P) -> ParsqlResult<Vec<P::Result>>
+    where
+        P: SqlQuery<Sqlite> + for<'a> SqlParams<dyn ToSql + 'a> + Send + 'static,
+        P::Result: FromSql + Send + 'static,
+    {
+        <Self as AsyncCrudOps>::fetch_scalars(self, params).await
+    }
+
     /// Executes a static query and returns `true` if at least one row matched.
     pub async fn fetch_exists<P>(&self, params: P) -> ParsqlResult<bool>
     where
@@ -313,6 +332,13 @@ pub trait AsyncCrudOps {
     async fn insert_many<T>(&self, entities: Vec<T>) -> ParsqlResult<u64>
     where
         T: SqlInsert<Sqlite> + for<'a> SqlParams<dyn ToSql + 'a> + Send + 'static;
+
+    /// Inserts multiple records in chunked multi-row `INSERT ... RETURNING` batches and decodes
+    /// all returned rows.
+    async fn insert_many_returning<T, R>(&self, entities: Vec<T>) -> ParsqlResult<Vec<R>>
+    where
+        T: SqlInsert<Sqlite> + for<'a> SqlParams<dyn ToSql + 'a> + Send + 'static,
+        R: for<'a> FromRow<Row<'a>, Error = ParsqlError> + Send + 'static;
 
     /// Updates records and returns the number of affected rows.
     async fn update<T>(&self, entity: T) -> ParsqlResult<u64>
@@ -379,6 +405,12 @@ pub trait AsyncCrudOps {
         P: SqlQuery<Sqlite> + for<'a> SqlParams<dyn ToSql + 'a> + Send + 'static,
         P::Result: FromSql + Send + 'static;
 
+    /// Executes a static query and decodes the first column of all matching rows into `Vec<P::Result>`.
+    async fn fetch_scalars<P>(&self, params: P) -> ParsqlResult<Vec<P::Result>>
+    where
+        P: SqlQuery<Sqlite> + for<'a> SqlParams<dyn ToSql + 'a> + Send + 'static,
+        P::Result: FromSql + Send + 'static;
+
     /// Executes a static query and returns `true` if at least one row matched.
     async fn fetch_exists<P>(&self, params: P) -> ParsqlResult<bool>
     where
@@ -433,6 +465,15 @@ impl AsyncCrudOps for AsyncSqlitePool {
         T: SqlInsert<Sqlite> + for<'a> SqlParams<dyn ToSql + 'a> + Send + 'static,
     {
         self.interact(move |conn| crud_ops::insert_many(conn, &entities))
+            .await
+    }
+
+    async fn insert_many_returning<T, R>(&self, entities: Vec<T>) -> ParsqlResult<Vec<R>>
+    where
+        T: SqlInsert<Sqlite> + for<'a> SqlParams<dyn ToSql + 'a> + Send + 'static,
+        R: for<'a> FromRow<Row<'a>, Error = ParsqlError> + Send + 'static,
+    {
+        self.interact(move |conn| crud_ops::insert_many_returning(conn, &entities))
             .await
     }
 
@@ -529,6 +570,15 @@ impl AsyncCrudOps for AsyncSqlitePool {
         P::Result: FromSql + Send + 'static,
     {
         self.interact(move |conn| crud_ops::fetch_scalar_opt(conn, &params))
+            .await
+    }
+
+    async fn fetch_scalars<P>(&self, params: P) -> ParsqlResult<Vec<P::Result>>
+    where
+        P: SqlQuery<Sqlite> + for<'a> SqlParams<dyn ToSql + 'a> + Send + 'static,
+        P::Result: FromSql + Send + 'static,
+    {
+        self.interact(move |conn| crud_ops::fetch_scalars(conn, &params))
             .await
     }
 

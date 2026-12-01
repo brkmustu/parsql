@@ -174,6 +174,7 @@ fn expand_sql_enum(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream>
     let rule = parse_container_rename(&input.attrs)?;
     let mut seen_values = std::collections::HashSet::new();
     let mut to_str_arms = Vec::with_capacity(data_enum.variants.len());
+    let mut to_str_ref_arms = Vec::with_capacity(data_enum.variants.len());
     let mut from_str_arms = Vec::with_capacity(data_enum.variants.len());
     let mut expected_list = Vec::with_capacity(data_enum.variants.len());
 
@@ -197,6 +198,7 @@ fn expand_sql_enum(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream>
             ));
         }
         to_str_arms.push(quote!(Self::#v_ident => #sql_val));
+        to_str_ref_arms.push(quote!(Self::#v_ident => &#sql_val));
         from_str_arms.push(quote!(#sql_val => ::core::result::Result::Ok(Self::#v_ident)));
         expected_list.push(sql_val);
     }
@@ -213,6 +215,16 @@ fn expand_sql_enum(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream>
             pub const fn as_str(&self) -> &'static str {
                 match self {
                     #(#to_str_arms,)*
+                }
+            }
+
+            /// Returns a `'static` reference to the SQL string representation for zero-allocation
+            /// `DynamicQuery` / `Filterable` parameter binding.
+            #[inline]
+            #[must_use]
+            pub const fn as_str_ref(&self) -> &'static &'static str {
+                match self {
+                    #(#to_str_ref_arms,)*
                 }
             }
 

@@ -89,7 +89,7 @@ fn test_mcp_migration_tools_apply_guard_and_resources() {
         database_url: Some("postgresql://admin:supersecret@localhost:5432/app".to_string()),
         active_profile: Some("prod".to_string()),
         allow_migrate: false,
-        verbose: false,
+        ..Default::default()
     });
 
     // migration_create creates files and returns lint report
@@ -132,7 +132,7 @@ fn test_mcp_migration_tools_apply_guard_and_resources() {
         "tools/call",
         json!({
             "name": "migration_apply",
-            "arguments": { "database_url": db_url }
+            "arguments": {}
         }),
     );
     assert_eq!(denied["result"]["isError"], true);
@@ -156,7 +156,7 @@ fn test_mcp_migration_tools_apply_guard_and_resources() {
         database_url: Some(db_url.clone()),
         active_profile: Some("dev".to_string()),
         allow_migrate: true,
-        verbose: false,
+        ..Default::default()
     });
 
     // Dry run does not create DB file
@@ -315,4 +315,165 @@ fn test_codegen_scramdb_emits_vector_hint() {
     assert!(code.contains("use parsql::scramdb::prelude::*;"));
     assert!(code.contains("VectorSearchQuery"));
     assert!(code.contains("pub struct InsertEmbedding"));
+}
+
+#[test]
+fn test_mcp_hardening_url_override_analyze_replace_and_codegen_types() {
+    let temp = tempfile::tempdir().unwrap();
+    let mig_dir = temp.path().join("migrations");
+    std::fs::create_dir_all(&mig_dir).unwrap();
+    let db_path = temp.path().join("hardened.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);")
+        .unwrap();
+    drop(conn);
+
+    let sqlite_slash_url = format!("sqlite://{}", db_path.display());
+
+    // 1. database_url override blocked by default
+    let locked_server = McpServer::new(McpServerConfig {
+        migrations_dir: mig_dir.clone(),
+        database_url: Some(sqlite_slash_url.clone()),
+        ..Default::default()
+    });
+
+    let override_denied = call_rpc(
+        &locked_server,
+        101,
+        "tools/call",
+        json!({
+            "name": "inspect_schema",
+            "arguments": { "database_url": format!("sqlite:{}", db_path.display()) }
+        }),
+    );
+    assert_eq!(override_denied["result"]["isError"], true);
+    let override_err = override_denied["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(override_err.contains("allow-url-override"), "got: {override_err}");
+
+    // 2. analyze: true blocked by default
+    let analyze_denied = call_rpc(
+        &locked_server,
+        102,
+        "tools/call",
+        json!({
+            "name": "explain_query",
+            "arguments": {
+                "sql": "SELECT id, name FROM items",
+                "analyze": true
+            }
+        }),
+    );
+    assert_eq!(analyze_denied["result"]["isError"], true);
+    let analyze_err = analyze_denied["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(analyze_err.contains("allow-analyze"), "got: {analyze_err}");
+
+    // 3. sqlite:// prefix stripping + SELECT REPLACE(...) allowed in explain_query
+    let explain_replace_ok = call_rpc(
+        &locked_server,
+        103,
+        "tools/call",
+        json!({
+            "name": "explain_query",
+            "arguments": {
+                "sql": "SELECT REPLACE(name, 'a', 'b') FROM items WHERE id = 1"
+            }
+        }),
+    );
+    assert_eq!(
+        explain_replace_ok["result"]["isError"], false,
+        "unexpected error: {explain_replace_ok}"
+    );
+
+    // 4. REPLACE INTO still rejected
+    let replace_into_denied = call_rpc(
+        &locked_server,
+        104,
+        "tools/call",
+        json!({
+            "name": "explain_query",
+            "arguments": {
+                "sql": "WITH x AS (SELECT 1) REPLACE INTO items (id, name) VALUES (1, 'a')"
+            }
+        }),
+    );
+    assert_eq!(replace_into_denied["result"]["isError"], true);
+
+    // 5. allow_url_override = true permits per-call override
+    let override_server = McpServer::new(McpServerConfig {
+        migrations_dir: mig_dir,
+        allow_url_override: true,
+        ..Default::default()
+    });
+    let override_ok = call_rpc(
+        &override_server,
+        105,
+        "tools/call",
+        json!({
+            "name": "inspect_schema",
+            "arguments": { "database_url": sqlite_slash_url }
+        }),
+    );
+    assert_eq!(override_ok["result"]["isError"], false);
+
+    // 6. Codegen maps Postgres REAL / FLOAT4 to f32 and sanitizes reserved keywords
+    let table = TableSchema {
+        schema: "public".to_string(),
+        name: "metrics".to_string(),
+        columns: vec![
+            ColumnSchema {
+                name: "id".to_string(),
+                data_type: "bigint".to_string(),
+                nullable: false,
+                default_value: None,
+                is_primary_key: true,
+            },
+            ColumnSchema {
+                name: "ratio".to_string(),
+                data_type: "real".to_string(),
+                nullable: false,
+                default_value: None,
+                is_primary_key: false,
+            },
+            ColumnSchema {
+                name: "score".to_string(),
+                data_type: "float4".to_string(),
+                nullable: true,
+                default_value: None,
+                is_primary_key: false,
+            },
+            ColumnSchema {
+                name: "async".to_string(),
+                data_type: "text".to_string(),
+                nullable: false,
+                default_value: None,
+                is_primary_key: false,
+            },
+            ColumnSchema {
+                name: "yield".to_string(),
+                data_type: "text".to_string(),
+                nullable: false,
+                default_value: None,
+                is_primary_key: false,
+            },
+            ColumnSchema {
+                name: "self".to_string(),
+                data_type: "text".to_string(),
+                nullable: false,
+                default_value: None,
+                is_primary_key: false,
+            },
+        ],
+        indexes: Vec::new(),
+        foreign_keys: Vec::new(),
+    };
+    let pg_code = generate_rust_code(&table, CodegenBackend::TokioPostgres);
+    assert!(pg_code.contains("pub ratio: f32,"), "got:\n{pg_code}");
+    assert!(pg_code.contains("pub score: Option<f32>,"), "got:\n{pg_code}");
+    assert!(pg_code.contains("pub r#async: String,"), "got:\n{pg_code}");
+    assert!(pg_code.contains("pub r#yield: String,"), "got:\n{pg_code}");
+    assert!(pg_code.contains("pub self_: String,"), "got:\n{pg_code}");
 }

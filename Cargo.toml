@@ -22,10 +22,11 @@ members = [
 authors = ["Mehmet Burak Muştu"]
 description = "Lightweight, zero-overhead SQL micro-CRUD, TUI migration manager, and MCP toolkit for Rust."
 edition = "2024"
+rust-version = "1.88"
 categories = ["database", "asynchronous"]
 keywords = ["database", "async", "postgres", "sqlite", "scramdb"]
-repository = "https://github.com/yazdostum-tr/parsql"
-version = "0.6.0"
+repository = "https://github.com/brkmustu/parsql"
+version = "0.6.1"
 license = "MIT OR Apache-2.0"
 
 [package]
@@ -34,6 +35,7 @@ version.workspace = true
 description = "Lightweight, zero-overhead SQL micro-CRUD, TUI migration manager, and MCP toolkit for Rust."
 license.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 categories.workspace = true
@@ -63,14 +65,14 @@ schema-check = ["parsql-macros/schema-check"]
 schema-check-live = ["parsql-macros/schema-check-live"]
 
 [workspace.dependencies]
-parsql-core = { path = "parsql-core", version = "0.6.0" }
-parsql-macros = { path = "parsql-macros", version = "0.6.0" }
-parsql-migrations = { path = "parsql-migrations", version = "0.6.0" }
-parsql-sqlite = { path = "parsql-sqlite", version = "0.6.0" }
-parsql-postgres = { path = "parsql-postgres", version = "0.6.0" }
-parsql-tokio-postgres = { path = "parsql-tokio-postgres", version = "0.6.0" }
-parsql-deadpool-postgres = { path = "parsql-deadpool-postgres", version = "0.6.0" }
-parsql-scramdb = { path = "parsql-scramdb", version = "0.6.0" }
+parsql-core = { path = "parsql-core", version = "0.6.1" }
+parsql-macros = { path = "parsql-macros", version = "0.6.1" }
+parsql-migrations = { path = "parsql-migrations", version = "0.6.1" }
+parsql-sqlite = { path = "parsql-sqlite", version = "0.6.1" }
+parsql-postgres = { path = "parsql-postgres", version = "0.6.1" }
+parsql-tokio-postgres = { path = "parsql-tokio-postgres", version = "0.6.1" }
+parsql-deadpool-postgres = { path = "parsql-deadpool-postgres", version = "0.6.1" }
+parsql-scramdb = { path = "parsql-scramdb", version = "0.6.1" }
 
 [dependencies]
 parsql-core = { workspace = true }

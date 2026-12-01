@@ -99,6 +99,7 @@ struct DeleteUserById {
 
 #[derive(Deletable, SqlParams)]
 #[table("users")]
+#[allow_full_table]
 struct DeleteAllUsers;
 
 #[derive(Filterable, Default)]
@@ -2086,4 +2087,601 @@ fn test_aliased_cols_join_projection() {
     let viewer = conn.fetch(&path_query).unwrap();
     assert_eq!(viewer.name, "Linus");
     assert_eq!(viewer.role_name, "viewer");
+}
+
+#[derive(FromRow, Debug, PartialEq, Eq)]
+struct ScopedNote {
+    id: i64,
+    tenant_id: i64,
+    title: String,
+    #[column(sql_enum)]
+    state: DeviceState,
+}
+
+#[derive(Insertable, SqlParams)]
+#[table("scoped_notes")]
+#[returning("id")]
+struct NewScopedNote {
+    tenant_id: i64,
+    title: String,
+    #[column(sql_enum)]
+    state: DeviceState,
+}
+
+#[derive(Queryable, SqlParams)]
+#[table("scoped_notes")]
+#[result(ScopedNote)]
+#[scope("tenant_id")]
+#[where_clause("id = :id AND tenant_id = :tenant_id")]
+struct GetScopedNote {
+    id: i64,
+    tenant_id: i64,
+}
+
+#[derive(Updateable, UpdateParams)]
+#[table("scoped_notes")]
+#[update("title, state")]
+#[where_clause("id = :id AND tenant_id = :tenant_id")]
+struct UpdateScopedNote {
+    id: i64,
+    #[scope]
+    tenant_id: i64,
+    title: String,
+    #[column(sql_enum)]
+    state: DeviceState,
+}
+
+#[derive(Deletable, SqlParams)]
+#[table("scoped_notes")]
+#[scope("tenant_id")]
+#[where_clause("id = :id AND tenant_id = :tenant_id")]
+struct DeleteScopedNote {
+    id: i64,
+    tenant_id: i64,
+}
+
+#[derive(Filterable)]
+#[table("scoped_notes")]
+#[result(ScopedNote)]
+#[order_by_allowed("id", "title")]
+#[default_order_by("id ASC")]
+struct ScopedNoteFilter {
+    #[scope]
+    tenant_id: i64,
+    #[filter(op = "like")]
+    title: Option<String>,
+    #[column(sql_enum)]
+    state: Option<DeviceState>,
+    #[column(sql_enum)]
+    #[filter(op = "ne")]
+    exclude_state: Option<DeviceState>,
+    #[sort]
+    sort: Option<SortSpec>,
+}
+
+#[derive(Filterable)]
+#[table("scoped_notes")]
+#[result(ScopedNote)]
+#[scope("tenant_id")]
+struct RequiredEnumScopedFilter {
+    tenant_id: i64,
+    #[column(sql_enum)]
+    state: DeviceState,
+}
+
+#[test]
+fn test_scope_and_filterable_sql_enum_end_to_end() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "
+        CREATE TABLE scoped_notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            state TEXT NOT NULL
+        );
+        ",
+    )
+    .unwrap();
+
+    let id_t1_a: i64 = conn
+        .insert_returning(&NewScopedNote {
+            tenant_id: 100,
+            title: "Alpha".to_string(),
+            state: DeviceState::Active,
+        })
+        .unwrap();
+    let id_t1_b: i64 = conn
+        .insert_returning(&NewScopedNote {
+            tenant_id: 100,
+            title: "Beta".to_string(),
+            state: DeviceState::PendingApproval,
+        })
+        .unwrap();
+    let id_t2_a: i64 = conn
+        .insert_returning(&NewScopedNote {
+            tenant_id: 200,
+            title: "Gamma".to_string(),
+            state: DeviceState::Active,
+        })
+        .unwrap();
+
+    // Queryable with #[scope]: tenant 100 sees id_t1_a, tenant 200 cannot see id_t1_a
+    let got = conn
+        .fetch(&GetScopedNote {
+            id: id_t1_a,
+            tenant_id: 100,
+        })
+        .unwrap();
+    assert_eq!(got.title, "Alpha");
+    assert!(conn
+        .fetch_optional(&GetScopedNote {
+            id: id_t1_a,
+            tenant_id: 200,
+        })
+        .unwrap()
+        .is_none());
+
+    // Filterable with #[scope] + Option<SqlEnum> + non-Option SqlEnum
+    let active_t1_filter = ScopedNoteFilter {
+        tenant_id: 100,
+        title: None,
+        state: Some(DeviceState::Active),
+        exclude_state: None,
+        sort: None,
+    };
+    let active_t1 = conn.filter(&active_t1_filter).unwrap();
+    assert_eq!(active_t1.len(), 1);
+    assert_eq!(active_t1[0].id, id_t1_a);
+    assert_eq!(conn.count(&active_t1_filter).unwrap(), 1);
+    assert!(conn.exists(&active_t1_filter).unwrap());
+
+    // All notes for tenant 100 excluding Revoked
+    let all_t1_filter = ScopedNoteFilter {
+        tenant_id: 100,
+        title: None,
+        state: None,
+        exclude_state: Some(DeviceState::Revoked),
+        sort: Some(SortSpec::desc("id")),
+    };
+    let all_t1 = conn.filter(&all_t1_filter).unwrap();
+    assert_eq!(all_t1.len(), 2);
+    assert_eq!(all_t1[0].id, id_t1_b);
+    assert_eq!(all_t1[1].id, id_t1_a);
+    assert_eq!(conn.count(&all_t1_filter).unwrap(), 2);
+    assert!(conn.exists(&all_t1_filter).unwrap());
+
+    // Required non-Option SqlEnum + struct-level #[scope("tenant_id")]
+    let req_enum_filter = RequiredEnumScopedFilter {
+        tenant_id: 200,
+        state: DeviceState::Active,
+    };
+    let t2_active = conn.filter(&req_enum_filter).unwrap();
+    assert_eq!(t2_active.len(), 1);
+    assert_eq!(t2_active[0].id, id_t2_a);
+    assert_eq!(conn.count(&req_enum_filter).unwrap(), 1);
+    assert!(conn.exists(&req_enum_filter).unwrap());
+
+    // Filterable IN operator with #[column(sql_enum)]
+    #[derive(Filterable)]
+    #[table("scoped_notes")]
+    #[result(ScopedNote)]
+    struct EnumInFilter {
+        #[scope]
+        tenant_id: i64,
+        #[column(sql_enum)]
+        #[filter(op = "in", column = "state")]
+        states: Option<Vec<DeviceState>>,
+    }
+    let in_filter = EnumInFilter {
+        tenant_id: 100,
+        states: Some(vec![DeviceState::Active, DeviceState::PendingApproval]),
+    };
+    let in_rows = conn.filter(&in_filter).unwrap();
+    assert_eq!(in_rows.len(), 2);
+    assert_eq!(conn.count(&in_filter).unwrap(), 2);
+
+    // Updateable with #[scope]: wrong tenant updates 0 rows, right tenant updates 1 row
+    let zero_upd = conn
+        .update(&UpdateScopedNote {
+            id: id_t1_b,
+            tenant_id: 200,
+            title: "Hijacked".to_string(),
+            state: DeviceState::Revoked,
+        })
+        .unwrap();
+    assert_eq!(zero_upd, 0);
+
+    let ok_upd = conn
+        .update(&UpdateScopedNote {
+            id: id_t1_b,
+            tenant_id: 100,
+            title: "Beta Updated".to_string(),
+            state: DeviceState::Revoked,
+        })
+        .unwrap();
+    assert_eq!(ok_upd, 1);
+
+    let revoked_t1 = conn
+        .fetch(&GetScopedNote {
+            id: id_t1_b,
+            tenant_id: 100,
+        })
+        .unwrap();
+    assert_eq!(revoked_t1.title, "Beta Updated");
+    assert_eq!(revoked_t1.state, DeviceState::Revoked);
+
+    // Deletable with #[scope]: wrong tenant deletes 0 rows, right tenant deletes 1 row
+    let zero_del = conn
+        .delete(&DeleteScopedNote {
+            id: id_t1_b,
+            tenant_id: 200,
+        })
+        .unwrap();
+    assert_eq!(zero_del, 0);
+
+    let ok_del = conn
+        .delete(&DeleteScopedNote {
+            id: id_t1_b,
+            tenant_id: 100,
+        })
+        .unwrap();
+    assert_eq!(ok_del, 1);
+    assert_eq!(conn.count(&all_t1_filter).unwrap(), 1);
+}
+
+#[derive(FromRow, Debug, Clone, PartialEq, Eq)]
+struct ReturnedUserRow {
+    id: i64,
+    name: String,
+    score: i64,
+}
+
+#[derive(FromRow, Debug, Clone, PartialEq, Eq)]
+struct ReturnedUserIdEmail {
+    id: i64,
+    email: String,
+}
+
+#[derive(Insertable, SqlParams)]
+#[table("users")]
+#[returning("id, name, score")]
+struct BatchInsertUserReturning {
+    name: String,
+    email: String,
+    active: bool,
+    score: i64,
+    deleted_at: Option<String>,
+}
+
+#[derive(Insertable, SqlParams)]
+#[table("users")]
+#[on_conflict("email", do_nothing)]
+#[returning("id, email")]
+struct InsertIgnoreUserReturning {
+    name: String,
+    email: String,
+    active: bool,
+    score: i64,
+    deleted_at: Option<String>,
+}
+
+#[derive(Filterable)]
+#[table("users")]
+#[result(User)]
+struct UserIdKeysetFilter {
+    #[filter(op = "eq")]
+    active: Option<bool>,
+    #[keyset(column = "id", direction = "asc")]
+    keyset: Option<Keyset<i64>>,
+}
+
+#[derive(Filterable)]
+#[table("users")]
+#[result(User)]
+#[default_order_by("score DESC, id DESC")]
+struct UserScoreKeysetFilter {
+    #[filter(op = "eq")]
+    active: Option<bool>,
+    #[keyset(columns = "score, id", direction = "desc")]
+    keyset: Option<Keyset<(i64, i64)>>,
+}
+
+#[test]
+fn test_insert_many_returning_and_keyset_cursor_pagination() {
+    let mut conn = setup_db();
+
+    // Missing #[returning(...)] fails explicitly even on an empty slice.
+    let err = conn
+        .insert_many_returning::<InsertUser, ReturnedUserRow>(&[])
+        .unwrap_err();
+    assert!(matches!(err, ParsqlError::InvalidQuery(_)));
+
+    // Empty slice with valid #[returning(...)] returns empty vec without hitting SQLite.
+    let empty_rows: Vec<ReturnedUserRow> = conn
+        .insert_many_returning(&Vec::<BatchInsertUserReturning>::new())
+        .unwrap();
+    assert!(empty_rows.is_empty());
+
+    // Single-row slice via insert_many_returning decodes full FromRow struct.
+    let single: Vec<ReturnedUserRow> = conn
+        .insert_many_returning(&[BatchInsertUserReturning {
+            name: "Alpha".into(),
+            email: "alpha@example.com".into(),
+            active: true,
+            score: 30,
+            deleted_at: None,
+        }])
+        .unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].name, "Alpha");
+    assert_eq!(single[0].score, 30);
+
+    // Multi-row batch insert_many_returning within a transaction.
+    let inserted = {
+        let tx = transactional::begin(&mut conn).unwrap();
+        let batch = vec![
+            BatchInsertUserReturning {
+                name: "Beta".into(),
+                email: "beta@example.com".into(),
+                active: true,
+                score: 50,
+                deleted_at: None,
+            },
+            BatchInsertUserReturning {
+                name: "Gamma".into(),
+                email: "gamma@example.com".into(),
+                active: true,
+                score: 50,
+                deleted_at: None,
+            },
+            BatchInsertUserReturning {
+                name: "Delta".into(),
+                email: "delta@example.com".into(),
+                active: false,
+                score: 99,
+                deleted_at: None,
+            },
+            BatchInsertUserReturning {
+                name: "Epsilon".into(),
+                email: "epsilon@example.com".into(),
+                active: true,
+                score: 10,
+                deleted_at: None,
+            },
+        ];
+        let rows: Vec<ReturnedUserRow> =
+            transactional::tx_insert_many_returning(&tx, &batch).unwrap();
+        tx.commit().unwrap();
+        rows
+    };
+    assert_eq!(inserted.len(), 4);
+    assert_eq!(inserted[0].name, "Beta");
+    assert_eq!(inserted[3].name, "Epsilon");
+
+    // ON CONFLICT DO NOTHING + RETURNING returns only newly inserted rows.
+    let conflict_batch = vec![
+        InsertIgnoreUserReturning {
+            name: "Duplicate Alpha".into(),
+            email: "alpha@example.com".into(),
+            active: true,
+            score: 1,
+            deleted_at: None,
+        },
+        InsertIgnoreUserReturning {
+            name: "Zeta".into(),
+            email: "zeta@example.com".into(),
+            active: true,
+            score: 20,
+            deleted_at: None,
+        },
+    ];
+    let conflict_ret: Vec<ReturnedUserIdEmail> =
+        conn.insert_many_returning(&conflict_batch).unwrap();
+    assert_eq!(conflict_ret.len(), 1);
+    assert_eq!(conflict_ret[0].email, "zeta@example.com");
+
+    // 1-column ASC keyset cursor pagination + count/exists ignore keyset.
+    let p1_filter = UserIdKeysetFilter {
+        active: Some(true),
+        keyset: Some(Keyset::first(2).for_cursor_page()),
+    };
+    assert_eq!(conn.count(&p1_filter).unwrap(), 5);
+    assert!(conn.exists(&p1_filter).unwrap());
+
+    let p1 = CursorPage::from_fetched(conn.filter(&p1_filter).unwrap(), 2);
+    assert!(p1.has_more);
+    assert_eq!(p1.items.len(), 2);
+    assert_eq!(
+        p1.items.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(),
+        vec!["Alpha", "Beta"]
+    );
+
+    let p2_cursor = p1.next_cursor(|u| u.id).unwrap();
+    let p2_filter = UserIdKeysetFilter {
+        active: Some(true),
+        keyset: Some(Keyset::after(p2_cursor, 2).for_cursor_page()),
+    };
+    let p2 = CursorPage::from_fetched(conn.filter(&p2_filter).unwrap(), 2);
+    assert!(p2.has_more);
+    assert_eq!(
+        p2.items.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(),
+        vec!["Gamma", "Epsilon"]
+    );
+
+    let p3_cursor = p2.next_cursor(|u| u.id).unwrap();
+    let p3_filter = UserIdKeysetFilter {
+        active: Some(true),
+        keyset: Some(Keyset::after(p3_cursor, 2).for_cursor_page()),
+    };
+    let p3 = CursorPage::from_fetched(conn.filter(&p3_filter).unwrap(), 2);
+    assert!(!p3.has_more);
+    assert!(p3.next_cursor(|u| u.id).is_none());
+    assert_eq!(
+        p3.items.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(),
+        vec!["Zeta"]
+    );
+
+    // 2-column DESC composite keyset handles tie scores (Gamma score=50 id=3, Beta score=50 id=2).
+    let none_fallback = conn
+        .filter(&UserScoreKeysetFilter {
+            active: Some(true),
+            keyset: None,
+        })
+        .unwrap();
+    assert_eq!(
+        none_fallback
+            .iter()
+            .map(|u| u.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Gamma", "Beta", "Alpha", "Zeta", "Epsilon"]
+    );
+
+    // First page size 1 stops on Gamma (score=50), then tests crossing equal-score cursor to Beta (score=50).
+    let s1 = CursorPage::from_fetched(
+        conn.filter(&UserScoreKeysetFilter {
+            active: Some(true),
+            keyset: Some(Keyset::first(1).for_cursor_page()),
+        })
+        .unwrap(),
+        1,
+    );
+    assert!(s1.has_more);
+    assert_eq!(s1.items[0].name, "Gamma");
+    let s1_cursor = s1.next_cursor(|u| (u.score, u.id));
+    assert_eq!(s1_cursor, Some((50, s1.items[0].id)));
+
+    // Next cursor at (score=50, id=gamma.id) must return Beta (also score=50, smaller id) then Alpha!
+    let s2 = CursorPage::from_fetched(
+        conn.filter(&UserScoreKeysetFilter {
+            active: Some(true),
+            keyset: Some(Keyset::after(s1_cursor.unwrap(), 2).for_cursor_page()),
+        })
+        .unwrap(),
+        2,
+    );
+    assert!(s2.has_more);
+    assert_eq!(
+        s2.items.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(),
+        vec!["Beta", "Alpha"]
+    );
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn test_async_insert_many_returning() {
+    let pool = AsyncSqlitePool::from_connection(setup_db());
+    let rows: Vec<ReturnedUserRow> = pool
+        .insert_many_returning(vec![
+            BatchInsertUserReturning {
+                name: "Async1".into(),
+                email: "async1@example.com".into(),
+                active: true,
+                score: 11,
+                deleted_at: None,
+            },
+            BatchInsertUserReturning {
+                name: "Async2".into(),
+                email: "async2@example.com".into(),
+                active: true,
+                score: 22,
+                deleted_at: None,
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].name, "Async1");
+    assert_eq!(rows[1].score, 22);
+}
+
+#[derive(Queryable, SqlParams)]
+#[table("users")]
+#[result(String)]
+#[select("email")]
+#[where_clause("active = :active")]
+#[order_by("id ASC")]
+struct GetEmailsByActive {
+    active: bool,
+}
+
+#[test]
+fn test_fetch_scalars_sync_tx_and_empty() {
+    let mut conn = setup_db();
+
+    // Empty table yields Ok(vec![]) instead of NotFound.
+    let empty_emails: Vec<String> = conn
+        .fetch_scalars(&GetEmailsByActive { active: true })
+        .unwrap();
+    assert!(empty_emails.is_empty());
+
+    conn.insert_many(&[
+        InsertUser {
+            name: "S1".into(),
+            email: "s1@example.com".into(),
+            active: true,
+            score: 10,
+            deleted_at: None,
+        },
+        InsertUser {
+            name: "S2".into(),
+            email: "s2@example.com".into(),
+            active: false,
+            score: 20,
+            deleted_at: None,
+        },
+        InsertUser {
+            name: "S3".into(),
+            email: "s3@example.com".into(),
+            active: true,
+            score: 30,
+            deleted_at: None,
+        },
+    ])
+    .unwrap();
+
+    let active_emails: Vec<String> = conn
+        .fetch_scalars(&GetEmailsByActive { active: true })
+        .unwrap();
+    assert_eq!(active_emails, vec!["s1@example.com", "s3@example.com"]);
+
+    let tx_emails = {
+        let tx = transactional::begin(&mut conn).unwrap();
+        let res = transactional::tx_fetch_scalars(&tx, &GetEmailsByActive { active: false })
+            .unwrap();
+        tx.commit().unwrap();
+        res
+    };
+    assert_eq!(tx_emails, vec!["s2@example.com"]);
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn test_async_fetch_scalars() {
+    let pool = AsyncSqlitePool::from_connection(setup_db());
+    let _: Vec<ReturnedUserRow> = pool
+        .insert_many_returning(vec![
+            BatchInsertUserReturning {
+                name: "A".into(),
+                email: "a@example.com".into(),
+                active: true,
+                score: 1,
+                deleted_at: None,
+            },
+            BatchInsertUserReturning {
+                name: "B".into(),
+                email: "b@example.com".into(),
+                active: true,
+                score: 2,
+                deleted_at: None,
+            },
+        ])
+        .await
+        .unwrap();
+
+    let emails: Vec<String> = pool
+        .fetch_scalars(GetEmailsByActive { active: true })
+        .await
+        .unwrap();
+    assert_eq!(emails, vec!["a@example.com", "b@example.com"]);
 }

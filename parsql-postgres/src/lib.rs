@@ -17,8 +17,9 @@ pub use postgres::{Client, NoTls, Row as PgRow, Transaction};
 
 pub use crud_ops::{
     count, delete, exec, exists, fetch, fetch_all, fetch_exists, fetch_one_opt, fetch_optional,
-    fetch_scalar, fetch_scalar_opt, filter, get_by_query, insert, insert_many, insert_returning,
-    select, select_all, update, update_optimistic, update_returning, update_returning_opt,
+    fetch_scalar, fetch_scalar_opt, fetch_scalars, filter, get_by_query, insert, insert_many,
+    insert_many_returning, insert_returning, select, select_all, update, update_optimistic,
+    update_returning, update_returning_opt,
 };
 pub use macros::*;
 pub use transaction_ops as transactional;
@@ -27,9 +28,9 @@ pub use transaction_ops as transactional;
 pub mod prelude {
     pub use crate::crud_ops::{
         count, delete, exec, exists, fetch, fetch_all, fetch_exists, fetch_one_opt,
-        fetch_optional, fetch_scalar, fetch_scalar_opt, filter, get_by_query, insert,
-        insert_many, insert_returning, select, select_all, update, update_optimistic,
-        update_returning, update_returning_opt,
+        fetch_optional, fetch_scalar, fetch_scalar_opt, fetch_scalars, filter, get_by_query,
+        insert, insert_many, insert_many_returning, insert_returning, select, select_all, update,
+        update_optimistic, update_returning, update_returning_opt,
     };
     pub use crate::macros::*;
     pub use crate::traits::{
@@ -112,6 +113,7 @@ mod tests {
 
     #[derive(Deletable, SqlParams)]
     #[table("users")]
+    #[allow_full_table]
     struct DeleteAllUsers;
 
     #[derive(Filterable, Default)]
@@ -446,7 +448,7 @@ mod tests {
         }
         assert_eq!(
             <UpdatePgItem as SqlCommand<Postgres>>::SQL,
-            "UPDATE \"pg_items\" SET \"title\" = $1, \"role\" = $2, \"version\" = \"version\" + 1 WHERE id = $3 AND \"version\" = $4"
+            "UPDATE \"pg_items\" SET \"title\" = $1, \"role\" = $2, \"version\" = \"version\" + 1 WHERE (id = $3) AND \"version\" = $4"
         );
         let upd = UpdatePgItem {
             id: 42,

@@ -38,7 +38,8 @@ pub use engine::{
 };
 pub use error::MigrationError;
 pub use introspect::{
-    ColumnSchema, DatabaseSchema, ForeignKeySchema, IndexSchema, SchemaDiff, TableSchema,
+    normalize_sql_type, ColumnSchema, DatabaseSchema, ForeignKeySchema, IndexSchema, SchemaDiff,
+    TableSchema,
 };
 pub use linter::{lint_migration, lint_sql, LintDialect, LintIssue, LintReport, LintSeverity};
 pub use loader::{

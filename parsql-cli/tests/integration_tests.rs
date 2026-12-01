@@ -1,7 +1,7 @@
 //! Integration tests for parsql-cli migration operations
 //! Tests core functionality with real SQLite database
 
-use parsql_cli::{config::Config, MigrateCommands, commands::migrate};
+use parsql_cli::{config::Config, MigrateCommands, OutputFormat, commands::migrate};
 use std::fs;
 use std::path::Path;
 use anyhow::Result;
@@ -177,6 +177,7 @@ async fn test_migration_validation() -> Result<()> {
             dir: None,
             check_gaps: true,
             verify_checksums: true,
+            format: OutputFormat::Text,
         },
         "",
         &config,
@@ -290,7 +291,9 @@ async fn test_lint_command_non_strict_and_strict() -> Result<()> {
             dialect: Some("postgres".to_string()),
             dir: None,
             since: None,
+            file: None,
             strict: true,
+            format: OutputFormat::Text,
         },
         "",
         &config,
@@ -312,7 +315,9 @@ async fn test_lint_command_non_strict_and_strict() -> Result<()> {
             dialect: Some("postgres".to_string()),
             dir: None,
             since: None,
+            file: None,
             strict: false,
+            format: OutputFormat::Text,
         },
         "",
         &config,
@@ -325,7 +330,9 @@ async fn test_lint_command_non_strict_and_strict() -> Result<()> {
             dialect: Some("postgres".to_string()),
             dir: None,
             since: None,
+            file: None,
             strict: true,
+            format: OutputFormat::Text,
         },
         "",
         &config,
@@ -477,6 +484,7 @@ async fn test_validate_detects_checksum_mismatch() -> Result<()> {
             dir: None,
             check_gaps: false,
             verify_checksums: true,
+            format: OutputFormat::Text,
         },
         &database_url,
         &config,
@@ -515,7 +523,9 @@ async fn test_lint_dir_since_scramdb_and_adopt_sqlx() -> Result<()> {
             dialect: Some("scramdb".to_string()),
             dir: Some(custom_dir.to_string_lossy().into_owned()),
             since: Some(2),
+            file: None,
             strict: true,
+            format: OutputFormat::Text,
         },
         "",
         &empty_default,
@@ -531,7 +541,9 @@ async fn test_lint_dir_since_scramdb_and_adopt_sqlx() -> Result<()> {
             dialect: Some("scramdb".to_string()),
             dir: Some(custom_dir.to_string_lossy().into_owned()),
             since: Some(3),
+            file: None,
             strict: true,
+            format: OutputFormat::Text,
         },
         "",
         &empty_default,

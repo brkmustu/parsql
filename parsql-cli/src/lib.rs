@@ -1,13 +1,76 @@
 //! Parsql CLI library
-//! 
+//!
 //! This crate provides the command-line interface for the parsql database toolkit.
 
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
+use parsql_migrations::LintSeverity;
+use serde::Serialize;
+use std::path::Path;
 
 pub mod config;
 pub mod utils;
 pub mod commands;
 pub mod ui;
+
+/// Output format for machine-readable CLI bridge commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum OutputFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+/// Single diagnostic item emitted by `--format json`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct JsonDiagnostic {
+    pub code: String,
+    pub severity: &'static str,
+    pub file: Option<String>,
+    pub line: Option<usize>,
+    pub message: String,
+}
+
+/// Locked JSON bridge envelope (`schema_version = 1`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct JsonReport {
+    pub schema_version: u32,
+    pub tool: &'static str,
+    pub version: &'static str,
+    pub command: &'static str,
+    pub ok: bool,
+    pub diagnostics: Vec<JsonDiagnostic>,
+}
+
+impl JsonReport {
+    #[must_use]
+    pub fn new(command: &'static str, ok: bool, diagnostics: Vec<JsonDiagnostic>) -> Self {
+        Self {
+            schema_version: 1,
+            tool: "parsql",
+            version: env!("CARGO_PKG_VERSION"),
+            command,
+            ok,
+            diagnostics,
+        }
+    }
+}
+
+/// Converts [`LintSeverity`] to the wire-contract string (`"error" | "warning" | "info"`).
+#[must_use]
+pub const fn lint_severity_str(severity: LintSeverity) -> &'static str {
+    match severity {
+        LintSeverity::Error => "error",
+        LintSeverity::Warning => "warning",
+        LintSeverity::Info => "info",
+    }
+}
+
+/// Normalizes a filesystem path for JSON output using forward slashes.
+#[must_use]
+pub fn normalize_path_str(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    raw.strip_prefix("./").unwrap_or(&raw).to_string()
+}
 
 #[derive(Subcommand)]
 pub enum MigrateCommands {
@@ -96,6 +159,10 @@ pub enum MigrateCommands {
         /// Verify migration checksums
         #[arg(long)]
         verify_checksums: bool,
+
+        /// Output format (text or json)
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
 
     /// List migration files
@@ -128,9 +195,17 @@ pub enum MigrateCommands {
         #[arg(long)]
         since: Option<i64>,
 
+        /// Lint a single SQL file directly instead of scanning the migrations directory
+        #[arg(long)]
+        file: Option<String>,
+
         /// Exit with a non-zero status if error-severity issues are found
         #[arg(long)]
         strict: bool,
+
+        /// Output format (text or json)
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
 
     /// Adopt existing applied rows from `_sqlx_migrations` into `parsql_migrations`
@@ -196,5 +271,9 @@ pub enum SchemaCommands {
             value_parser = ["auto", "postgres", "postgresql", "scramdb", "sqlite"]
         )]
         dialect: String,
+
+        /// Output format (text or json)
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
 }

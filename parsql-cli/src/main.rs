@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use parsql_cli::{commands, config, ui, MigrateCommands, SchemaCommands};
+use parsql_cli::{commands, config, ui, MigrateCommands, OutputFormat, SchemaCommands};
 
 /// Parsql database toolkit CLI.
 #[derive(Parser)]
@@ -71,6 +71,21 @@ enum Commands {
         /// Enable mutating migration_apply tool (read-only + local file creation by default)
         #[arg(long)]
         allow_migrate: bool,
+
+        /// Allow per-call database_url overrides in MCP tool arguments
+        #[arg(long)]
+        allow_url_override: bool,
+
+        /// Allow EXPLAIN ANALYZE execution in explain_query MCP tool
+        #[arg(long)]
+        allow_analyze: bool,
+    },
+
+    /// Print parsql CLI version information
+    Version {
+        /// Output version metadata as JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Initialize a new parsql project
@@ -84,16 +99,46 @@ enum Commands {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    colored::control::set_override(true);
+    let is_mcp = matches!(cli.command, Some(Commands::Mcp { .. }));
+    let is_json = matches!(
+        cli.command,
+        Some(Commands::Version { json: true })
+            | Some(Commands::Schema {
+                action: None,
+                json: true,
+                ..
+            })
+            | Some(Commands::Schema {
+                action: Some(SchemaCommands::Check {
+                    format: OutputFormat::Json,
+                    ..
+                }),
+                ..
+            })
+            | Some(Commands::Migrate {
+                action: MigrateCommands::Lint {
+                    format: OutputFormat::Json,
+                    ..
+                } | MigrateCommands::Validate {
+                    format: OutputFormat::Json,
+                    ..
+                },
+            })
+    );
+
+    colored::control::set_override(!is_json);
+
+    if let Some(Commands::Version { json }) = cli.command {
+        print_version(json);
+        return Ok(());
+    }
 
     let mut config = config::load_config(&cli.config)?;
     if let Some(ref profile_name) = cli.profile {
         config.apply_profile(profile_name)?;
     }
 
-    let is_mcp = matches!(cli.command, Some(Commands::Mcp { .. }));
-
-    if cli.verbose && !is_mcp {
+    if cli.verbose && !is_mcp && !is_json {
         println!(
             "{}",
             format!("Parsql CLI v{}", env!("CARGO_PKG_VERSION"))
@@ -187,14 +232,36 @@ fn main() -> Result<()> {
                     file,
                     from_migrations,
                     dialect,
+                    format,
                     ..
                 }) => {
                     let source = if let Some(path) = from_migrations {
                         commands::schema::SchemaSource::Migrations { path, dialect }
                     } else {
-                        commands::schema::SchemaSource::Live(resolve_live_url()?)
+                        match resolve_live_url() {
+                            Ok(url) => commands::schema::SchemaSource::Live(url),
+                            Err(err) => {
+                                if format == OutputFormat::Json {
+                                    let report = parsql_cli::JsonReport::new(
+                                        "schema check",
+                                        false,
+                                        vec![parsql_cli::JsonDiagnostic {
+                                            code: "SCHEMA_MISSING_URL".to_string(),
+                                            severity: "error",
+                                            file: Some(parsql_cli::normalize_path_str(
+                                                std::path::Path::new(&file),
+                                            )),
+                                            line: None,
+                                            message: err.to_string(),
+                                        }],
+                                    );
+                                    println!("{}", serde_json::to_string(&report)?);
+                                }
+                                return Err(err);
+                            }
+                        }
                     };
-                    commands::schema::handle_check_from(&source, &config, &file)?;
+                    commands::schema::handle_check_from(&source, &config, &file, format)?;
                 }
             }
         }
@@ -202,6 +269,8 @@ fn main() -> Result<()> {
         Commands::Mcp {
             database_url,
             allow_migrate,
+            allow_url_override,
+            allow_analyze,
         } => {
             let resolved_url = database_url
                 .or(cli.database_url)
@@ -213,10 +282,16 @@ fn main() -> Result<()> {
                 database_url: resolved_url,
                 active_profile: config.active_profile.clone(),
                 allow_migrate,
+                allow_url_override,
+                allow_analyze,
                 verbose: cli.verbose,
             };
 
             parsql_mcp::run_stdio(mcp_cfg)?;
+        }
+
+        Commands::Version { json } => {
+            print_version(json);
         }
 
         Commands::Init { path } => {
@@ -225,6 +300,20 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn print_version(json: bool) {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "tool": "parsql",
+                "version": env!("CARGO_PKG_VERSION"),
+            })
+        );
+    } else {
+        println!("parsql {}", env!("CARGO_PKG_VERSION"));
+    }
 }
 
 fn init_project(path: &str) -> Result<()> {
@@ -283,7 +372,7 @@ verify_checksums = true
     if !readme_path.exists() {
         let readme_content = r#"# Parsql Project
 
-This project uses [parsql](https://github.com/yazdostum-tr/parsql) for database management.
+This project uses [parsql](https://github.com/brkmustu/parsql) for database management.
 
 ## Getting Started
 

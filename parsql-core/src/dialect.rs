@@ -68,6 +68,11 @@ pub trait Dialect: Copy + Send + Sync + 'static {
 
     /// Returns `true` if the dialect natively supports `ILIKE`.
     fn supports_ilike() -> bool;
+
+    /// Returns `true` if `OFFSET` without `LIMIT` requires emitting `LIMIT -1` first (e.g. SQLite).
+    fn requires_limit_for_offset() -> bool {
+        false
+    }
 }
 
 /// PostgreSQL dialect (`$1`, `$2`, ..., native `ILIKE`).
@@ -101,5 +106,9 @@ impl Dialect for Sqlite {
 
     fn supports_ilike() -> bool {
         false
+    }
+
+    fn requires_limit_for_offset() -> bool {
+        true
     }
 }

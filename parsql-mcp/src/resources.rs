@@ -58,6 +58,8 @@ pub fn read_resource(cfg: &McpServerConfig, uri: &str) -> anyhow::Result<Value> 
                 "allow_out_of_order": cfg.migration_config.allow_out_of_order,
                 "active_profile": cfg.active_profile,
                 "allow_migrate": cfg.allow_migrate,
+                "allow_url_override": cfg.allow_url_override,
+                "allow_analyze": cfg.allow_analyze,
                 "database_url": cfg.database_url.as_deref().map(mask_database_url),
             })
         }
@@ -72,4 +74,23 @@ pub fn read_resource(cfg: &McpServerConfig, uri: &str) -> anyhow::Result<Value> 
             "text": serde_json::to_string_pretty(&payload)?
         }]
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_resource_includes_override_and_analyze_flags() {
+        let cfg = McpServerConfig {
+            allow_url_override: true,
+            allow_analyze: true,
+            ..McpServerConfig::default()
+        };
+        let res = read_resource(&cfg, "parsql://config").unwrap();
+        let text = res["contents"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["allow_url_override"], true);
+        assert_eq!(parsed["allow_analyze"], true);
+    }
 }

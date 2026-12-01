@@ -17,10 +17,10 @@ pub use parsql_core;
 pub use parsql_tokio_postgres::macros::*;
 pub use parsql_tokio_postgres::{
     count, crud_ops, delete, exec, exists, fetch, fetch_all, fetch_exists, fetch_one_opt,
-    fetch_optional, fetch_scalar, fetch_scalar_opt, filter, insert, insert_many,
-    insert_returning, macros, select, select_all, traits, transactional, update,
-    update_optimistic, update_returning, update_returning_opt, Client, NoTls, PgRow, PgToSql,
-    Transaction,
+    fetch_optional, fetch_scalar, fetch_scalar_opt, fetch_scalars, filter, insert, insert_many,
+    insert_many_returning, insert_returning, macros, select, select_all, traits, transactional,
+    update, update_optimistic, update_returning, update_returning_opt, Client, NoTls, PgRow,
+    PgToSql, Transaction,
 };
 pub use vector::{
     build_anode_index_sql, create_anode_index, format_vector_literal, vector_search,
@@ -37,9 +37,76 @@ pub use parsql_deadpool_postgres::{
 /// types matching [`create_pool`].
 #[cfg(feature = "pool")]
 pub mod pool {
+    pub use crate::branching::{
+        build_create_branch_at_sql, build_create_branch_sql, build_drop_branch_sql,
+    };
     pub use crate::client::create_pool;
     pub use crate::config::{normalize_scramdb_url, parse_ssl_mode, ScramDbConfig, ScramDbSslMode};
+    pub use crate::vector::{
+        build_anode_index_sql, format_vector_literal, DistanceMetric, VectorSearchQuery,
+    };
     pub use parsql_deadpool_postgres::prelude::*;
+
+    async fn checkout(pool: &Pool) -> ParsqlResult<PoolClient> {
+        pool.get()
+            .await
+            .map_err(|e| ParsqlError::ConnectionPool(e.to_string()))
+    }
+
+    /// Creates a zero-copy clone branch `branch` from `source` using a pooled connection.
+    pub async fn create_branch(pool: &Pool, branch: &str, source: &str) -> ParsqlResult<()> {
+        let client = checkout(pool).await?;
+        crate::branching::create_branch(&client, branch, source).await
+    }
+
+    /// Creates a PITR clone branch `branch` from `source` at `timestamp` using a pooled connection.
+    pub async fn create_branch_at(
+        pool: &Pool,
+        branch: &str,
+        source: &str,
+        timestamp: &str,
+    ) -> ParsqlResult<()> {
+        let client = checkout(pool).await?;
+        crate::branching::create_branch_at(&client, branch, source, timestamp).await
+    }
+
+    /// Drops a branch database using a pooled connection.
+    pub async fn drop_branch(pool: &Pool, branch: &str) -> ParsqlResult<()> {
+        let client = checkout(pool).await?;
+        crate::branching::drop_branch(&client, branch).await
+    }
+
+    /// Drops a branch database if it exists using a pooled connection.
+    pub async fn drop_branch_if_exists(pool: &Pool, branch: &str) -> ParsqlResult<()> {
+        let client = checkout(pool).await?;
+        crate::branching::drop_branch_if_exists(&client, branch).await
+    }
+
+    /// Creates a ScramDB `ANODE` vector index on `table(column)` using a pooled connection.
+    pub async fn create_anode_index(
+        pool: &Pool,
+        table: &str,
+        column: &str,
+        index_name: Option<&str>,
+        metric: DistanceMetric,
+    ) -> ParsqlResult<()> {
+        let client = checkout(pool).await?;
+        crate::vector::create_anode_index(&client, table, column, index_name, metric).await
+    }
+
+    /// Executes a [`VectorSearchQuery`] using a pooled connection and maps rows via [`FromRow`].
+    pub async fn vector_search<R>(
+        pool: &Pool,
+        query: &VectorSearchQuery,
+        embedding: &[f32],
+    ) -> ParsqlResult<Vec<R>>
+    where
+        R: FromRow<PgRow>,
+        R::Error: Into<ParsqlError>,
+    {
+        let client = checkout(pool).await?;
+        crate::vector::vector_search(&client, query, embedding).await
+    }
 }
 
 /// Convenient ScramDB prelude exporting core CRUD, traits, macros, config, branching, and vector search helpers.
@@ -65,9 +132,9 @@ pub mod prelude {
     pub use parsql_core::prelude::*;
     pub use parsql_tokio_postgres::crud_ops::{
         count, delete, exec, exists, fetch, fetch_all, fetch_exists, fetch_one_opt,
-        fetch_optional, fetch_scalar, fetch_scalar_opt, filter, insert, insert_many,
-        insert_returning, select, select_all, update, update_optimistic, update_returning,
-        update_returning_opt,
+        fetch_optional, fetch_scalar, fetch_scalar_opt, fetch_scalars, filter, insert, insert_many,
+        insert_many_returning, insert_returning, select, select_all, update, update_optimistic,
+        update_returning, update_returning_opt,
     };
     pub use parsql_tokio_postgres::macros::*;
     pub use parsql_tokio_postgres::traits::{
@@ -233,11 +300,39 @@ mod tests {
 
         fn assert_pool_crud_ops<T: PoolCrudOps>() {}
         assert_pool_crud_ops::<Pool>();
+        assert_pool_crud_ops::<PoolClient>();
+        assert_pool_crud_ops::<PoolTransaction<'_>>();
         let _: Option<PoolTransaction<'_>> = None;
         let _: Option<crate::pool::Transaction<'_>> = None;
         let _: fn(&mut PgRow) -> ParsqlResult<()> = |_| Ok(());
         let q = crate::macros::sql_query!("SELECT 1 FROM items WHERE id = :id" => i64, id = 1i64);
         assert_eq!(SqlParams::params(&q).unwrap().len(), 1);
+
+        fn assert_send<F: std::future::Future + Send>(_: F) {}
+        let _check_pool_wrappers = |pool: &Pool, client: &PoolClient| {
+            let vq = VectorSearchQuery::new("items", "embedding");
+            assert_send(crate::pool::create_branch(pool, "b", "main"));
+            assert_send(crate::pool::create_branch_at(
+                pool,
+                "b",
+                "main",
+                "2026-11-01 00:00:00",
+            ));
+            assert_send(crate::pool::drop_branch(pool, "b"));
+            assert_send(crate::pool::drop_branch_if_exists(pool, "b"));
+            assert_send(crate::pool::create_anode_index(
+                pool,
+                "items",
+                "embedding",
+                None,
+                DistanceMetric::Cosine,
+            ));
+            assert_send(crate::pool::vector_search::<ItemRow>(pool, &vq, &[0.1, 0.2]));
+            assert_send(PoolCrudOps::fetch_all(
+                client,
+                &crate::macros::sql_query!("SELECT id, title FROM items" => ItemRow),
+            ));
+        };
     }
 }
 

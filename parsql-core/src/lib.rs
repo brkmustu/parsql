@@ -5,6 +5,7 @@
 pub mod dialect;
 pub mod error;
 pub mod query;
+pub mod sql_lex;
 pub mod traits;
 mod tuples;
 
@@ -13,8 +14,8 @@ pub mod prelude {
     pub use crate::dialect::{validate_identifier, Dialect, Postgres, Sqlite};
     pub use crate::error::{DbErrorKind, ParsqlError, ParsqlResult};
     pub use crate::query::{
-        build_insert_many_sql, ConstSqlBuf, FilterOp, Pagination, SortDirection, SortSpec,
-        SqlBuffer,
+        build_insert_many_returning_sql, build_insert_many_sql, ConstSqlBuf, CursorPage,
+        FilterOp, Keyset, Pagination, SortDirection, SortSpec, SqlBuffer,
     };
     pub use crate::trace_sql;
     pub use crate::traits::{
@@ -246,6 +247,106 @@ mod tests {
         let bad_col =
             build_insert_many_sql::<Postgres>("\"users\"", &["name; DROP"], 1, None).unwrap_err();
         assert!(matches!(bad_col, ParsqlError::InvalidIdentifier(_)));
+    }
+
+    #[test]
+    fn test_build_insert_many_returning_and_keyset_cursor_primitives() {
+        use crate::query::{
+            build_insert_many_returning_sql, CursorPage, Keyset, SortDirection, SqlBuffer,
+        };
+
+        let pg_ret = build_insert_many_returning_sql::<Postgres>(
+            "\"users\"",
+            &["name", "email"],
+            2,
+            Some("ON CONFLICT (\"email\") DO NOTHING"),
+            "RETURNING \"id\", \"email\"",
+        )
+        .unwrap();
+        assert_eq!(
+            pg_ret,
+            "INSERT INTO \"users\" (\"name\", \"email\") VALUES ($1, $2), ($3, $4) ON CONFLICT (\"email\") DO NOTHING RETURNING \"id\", \"email\""
+        );
+
+        let sq_ret = build_insert_many_returning_sql::<Sqlite>(
+            "\"users\"",
+            &["name"],
+            2,
+            None,
+            "RETURNING \"id\"",
+        )
+        .unwrap();
+        assert_eq!(
+            sq_ret,
+            "INSERT INTO \"users\" (\"name\") VALUES (?1), (?2) RETURNING \"id\""
+        );
+
+        assert!(matches!(
+            build_insert_many_returning_sql::<Sqlite>("\"users\"", &["name"], 1, None, "   "),
+            Err(ParsqlError::InvalidQuery(_))
+        ));
+
+        // 1-column ASC keyset on PostgreSQL
+        let mut pg_buf: SqlBuffer<Postgres> = SqlBuffer::new();
+        pg_buf.push_raw("SELECT \"id\" FROM \"users\"");
+        let idx = pg_buf
+            .push_keyset_condition(&["id"], SortDirection::Asc)
+            .unwrap();
+        assert_eq!(idx, vec![1]);
+        pg_buf
+            .push_keyset_order_by(&["id"], SortDirection::Asc)
+            .unwrap();
+        assert_eq!(
+            pg_buf.finish(),
+            "SELECT \"id\" FROM \"users\" WHERE \"id\" > $1 ORDER BY \"id\" ASC"
+        );
+
+        // 2-column composite DESC keyset on SQLite
+        let mut sq_buf: SqlBuffer<Sqlite> = SqlBuffer::new();
+        sq_buf.push_raw("SELECT \"id\" FROM \"posts\"");
+        let _ = sq_buf
+            .push_where_condition("tenant_id", FilterOp::Eq)
+            .unwrap();
+        let idx2 = sq_buf
+            .push_keyset_condition(&["created_at", "id"], SortDirection::Desc)
+            .unwrap();
+        assert_eq!(idx2, vec![2, 3]);
+        sq_buf
+            .push_keyset_order_by(&["created_at", "id"], SortDirection::Desc)
+            .unwrap();
+        assert_eq!(
+            sq_buf.finish(),
+            "SELECT \"id\" FROM \"posts\" WHERE \"tenant_id\" = ?1 AND (\"created_at\", \"id\") < (?2, ?3) ORDER BY \"created_at\" DESC, \"id\" DESC"
+        );
+
+        let mut invalid_buf: SqlBuffer<Sqlite> = SqlBuffer::new();
+        assert!(matches!(
+            invalid_buf.push_keyset_condition(&[], SortDirection::Asc),
+            Err(ParsqlError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            invalid_buf.push_keyset_condition(&["id; DROP"], SortDirection::Asc),
+            Err(ParsqlError::InvalidIdentifier(_))
+        ));
+
+        // Keyset + CursorPage slicing
+        let ks_first: Keyset<i64> = Keyset::first(2);
+        assert_eq!(ks_first.after, None);
+        assert_eq!(ks_first.for_cursor_page().limit, 3);
+
+        let page_full = CursorPage::from_fetched(vec![10i64, 20, 30], 2);
+        assert!(page_full.has_more);
+        assert_eq!(page_full.items, vec![10, 20]);
+        assert_eq!(page_full.next_cursor(|v| *v), Some(20));
+
+        let page_exact = CursorPage::from_fetched(vec![10i64, 20], 2);
+        assert!(!page_exact.has_more);
+        assert_eq!(page_exact.items, vec![10, 20]);
+        assert_eq!(page_exact.next_cursor(|v| *v), None);
+
+        let page_empty: CursorPage<i64> = CursorPage::from_fetched(vec![], 2);
+        assert!(!page_empty.has_more);
+        assert_eq!(page_empty.next_cursor(|v| *v), None);
     }
 
     #[test]

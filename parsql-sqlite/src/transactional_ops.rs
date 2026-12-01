@@ -12,8 +12,9 @@ use rusqlite::{types::FromSql, Connection, Row, ToSql, Transaction};
 
 use crate::crud_ops::{
     count, delete, exec, exists, fetch, fetch_all, fetch_exists, fetch_one_opt, fetch_optional,
-    fetch_scalar, fetch_scalar_opt, filter, insert, insert_many, insert_returning, map_sqlite_err,
-    select, select_all, update, update_returning, update_returning_opt,
+    fetch_scalar, fetch_scalar_opt, fetch_scalars, filter, insert, insert_many,
+    insert_many_returning, insert_returning, map_sqlite_err, select, select_all, update,
+    update_returning, update_returning_opt,
 };
 use crate::traits::CrudOps;
 
@@ -38,6 +39,14 @@ impl CrudOps for Transaction<'_> {
         T: SqlInsert<Sqlite> + SqlParams<dyn ToSql + 'p>,
     {
         insert_many(self, entities)
+    }
+
+    fn insert_many_returning<'p, T, R>(&self, entities: &'p [T]) -> ParsqlResult<Vec<R>>
+    where
+        T: SqlInsert<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        R: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+    {
+        insert_many_returning(self, entities)
     }
 
     fn update<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
@@ -125,6 +134,14 @@ impl CrudOps for Transaction<'_> {
         fetch_scalar_opt(self, params)
     }
 
+    fn fetch_scalars<'p, P>(&self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+    where
+        P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+        P::Result: FromSql,
+    {
+        fetch_scalars(self, params)
+    }
+
     fn fetch_exists<'p, P>(&self, params: &'p P) -> ParsqlResult<bool>
     where
         P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
@@ -207,6 +224,18 @@ where
     T: SqlInsert<Sqlite> + SqlParams<dyn ToSql + 'p>,
 {
     insert_many(tx, entities)
+}
+
+/// Inserts multiple records with `RETURNING` within a transaction and decodes all returned rows.
+pub fn tx_insert_many_returning<'p, T, R>(
+    tx: &Transaction<'_>,
+    entities: &'p [T],
+) -> ParsqlResult<Vec<R>>
+where
+    T: SqlInsert<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    R: for<'a> FromRow<Row<'a>, Error = ParsqlError>,
+{
+    insert_many_returning(tx, entities)
 }
 
 /// Updates records within a transaction.
@@ -323,6 +352,18 @@ where
     P::Result: FromSql,
 {
     fetch_scalar_opt(tx, params)
+}
+
+/// Fetches the first column of all matching rows into `Vec<P::Result>` within a transaction.
+pub fn tx_fetch_scalars<'p, P>(
+    tx: &Transaction<'_>,
+    params: &'p P,
+) -> ParsqlResult<Vec<P::Result>>
+where
+    P: SqlQuery<Sqlite> + SqlParams<dyn ToSql + 'p>,
+    P::Result: FromSql,
+{
+    fetch_scalars(tx, params)
 }
 
 /// Returns `true` if a static query yields at least one row within a transaction.

@@ -16,6 +16,10 @@ pub struct McpServerConfig {
     pub active_profile: Option<String>,
     /// Whether `migration_apply` is permitted (`false` by default).
     pub allow_migrate: bool,
+    /// Whether per-call `database_url` overrides are permitted in tool arguments (`false` by default).
+    pub allow_url_override: bool,
+    /// Whether `EXPLAIN ANALYZE` is permitted in `explain_query` (`false` by default).
+    pub allow_analyze: bool,
     /// Whether verbose diagnostics should be emitted to `stderr`.
     pub verbose: bool,
 }
@@ -28,6 +32,8 @@ impl Default for McpServerConfig {
             database_url: None,
             active_profile: None,
             allow_migrate: false,
+            allow_url_override: false,
+            allow_analyze: false,
             verbose: false,
         }
     }

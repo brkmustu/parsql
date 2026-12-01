@@ -4,7 +4,7 @@ use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::{
     parse::{Parse, ParseStream},
-    parse_macro_input, Expr, Ident, LitStr, Token, Type,
+    parse_macro_input, punctuated::Punctuated, Expr, Ident, LitStr, Token, Type,
 };
 
 use crate::tokenizer::{tokenize_clause, ParamRegistry};
@@ -15,12 +15,14 @@ struct InlineBinding {
     owned: bool,
 }
 
-struct InlineSqlInput {
+pub(crate) struct InlineSqlInput {
     hygienic_paths: Option<(syn::Path, syn::Path)>,
     sql: LitStr,
     result_ty: Option<Type>,
     bindings: Vec<InlineBinding>,
     owned_all: bool,
+    scoped_cols: Vec<(String, proc_macro2::Span)>,
+    unscoped: bool,
 }
 
 fn parse_optional_hygienic_paths(
@@ -48,16 +50,79 @@ fn parse_optional_hygienic_paths(
     Ok(Some((core_path, to_sql_path)))
 }
 
-fn try_consume_owned_sql_prefix(input: ParseStream<'_>) -> syn::Result<bool> {
-    if input.peek(Ident) {
-        let fork = input.fork();
-        let ident: Ident = fork.parse()?;
-        if ident == "owned" && fork.peek(LitStr) {
-            let _: Ident = input.parse()?;
-            return Ok(true);
+struct InlinePrefixes {
+    owned_all: bool,
+    scoped_cols: Vec<(String, proc_macro2::Span)>,
+    unscoped: bool,
+}
+
+fn parse_inline_prefixes(input: ParseStream<'_>) -> syn::Result<InlinePrefixes> {
+    let mut owned_all = false;
+    let mut scoped_cols: Vec<(String, proc_macro2::Span)> = Vec::new();
+    let mut seen_scoped = false;
+    let mut unscoped = false;
+
+    while input.peek(Ident) {
+        let kw: Ident = input.parse()?;
+        if kw == "owned" {
+            if owned_all {
+                return Err(syn::Error::new_spanned(kw, "duplicate `owned` modifier"));
+            }
+            owned_all = true;
+        } else if kw == "unscoped" {
+            if unscoped {
+                return Err(syn::Error::new_spanned(kw, "duplicate `unscoped` modifier"));
+            }
+            unscoped = true;
+        } else if kw == "scoped" {
+            if seen_scoped {
+                return Err(syn::Error::new_spanned(
+                    kw,
+                    "duplicate `scoped(...)` modifier",
+                ));
+            }
+            seen_scoped = true;
+            if !input.peek(syn::token::Paren) {
+                return Err(syn::Error::new_spanned(
+                    kw,
+                    "`scoped` requires column arguments, e.g. `scoped(\"tenant_id\")`",
+                ));
+            }
+            let content;
+            syn::parenthesized!(content in input);
+            let lits = Punctuated::<LitStr, Token![,]>::parse_terminated(&content)?;
+            if lits.is_empty() {
+                return Err(syn::Error::new_spanned(
+                    kw,
+                    "`scoped(...)` requires at least one column name",
+                ));
+            }
+            for lit in lits {
+                let col = lit.value().trim().to_string();
+                crate::ident::quote_qualified_ident(&col)
+                    .map_err(|e| syn::Error::new(lit.span(), e))?;
+                scoped_cols.push((col, lit.span()));
+            }
+        } else {
+            return Err(syn::Error::new_spanned(
+                kw,
+                "expected SQL string literal or `owned` / `scoped(...)` / `unscoped` modifier",
+            ));
         }
     }
-    Ok(false)
+
+    if unscoped && !scoped_cols.is_empty() {
+        return Err(syn::Error::new(
+            scoped_cols[0].1,
+            "cannot combine `scoped(...)` and `unscoped`",
+        ));
+    }
+
+    Ok(InlinePrefixes {
+        owned_all,
+        scoped_cols,
+        unscoped,
+    })
 }
 
 fn parse_bindings(input: ParseStream<'_>) -> syn::Result<Vec<InlineBinding>> {
@@ -92,12 +157,12 @@ fn parse_bindings(input: ParseStream<'_>) -> syn::Result<Vec<InlineBinding>> {
     Ok(bindings)
 }
 
-struct InlineQueryParser(InlineSqlInput);
+pub(crate) struct InlineQueryParser(pub(crate) InlineSqlInput);
 
 impl Parse for InlineQueryParser {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let hygienic_paths = parse_optional_hygienic_paths(input)?;
-        let owned_all = try_consume_owned_sql_prefix(input)?;
+        let prefixes = parse_inline_prefixes(input)?;
         let sql: LitStr = input.parse()?;
         let result_ty = if input.peek(Token![=>]) {
             let _: Token![=>] = input.parse()?;
@@ -114,17 +179,19 @@ impl Parse for InlineQueryParser {
             sql,
             result_ty,
             bindings,
-            owned_all,
+            owned_all: prefixes.owned_all,
+            scoped_cols: prefixes.scoped_cols,
+            unscoped: prefixes.unscoped,
         }))
     }
 }
 
-struct InlineExecParser(InlineSqlInput);
+pub(crate) struct InlineExecParser(pub(crate) InlineSqlInput);
 
 impl Parse for InlineExecParser {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let hygienic_paths = parse_optional_hygienic_paths(input)?;
-        let owned_all = try_consume_owned_sql_prefix(input)?;
+        let prefixes = parse_inline_prefixes(input)?;
         let sql: LitStr = input.parse()?;
         if input.peek(Token![,]) {
             let _: Token![,] = input.parse()?;
@@ -135,7 +202,9 @@ impl Parse for InlineExecParser {
             sql,
             result_ty: None,
             bindings,
-            owned_all,
+            owned_all: prefixes.owned_all,
+            scoped_cols: prefixes.scoped_cols,
+            unscoped: prefixes.unscoped,
         }))
     }
 }
@@ -299,7 +368,7 @@ fn split_cols_macros(sql: &str, span: proc_macro2::Span) -> syn::Result<Vec<SqlP
     Ok(parts)
 }
 
-fn expand_inline_sql(
+pub(crate) fn expand_inline_sql(
     parsed: InlineSqlInput,
     is_sqlite: bool,
     is_query: bool,
@@ -362,6 +431,25 @@ fn expand_inline_sql(
             ));
         }
     }
+
+    if !parsed.scoped_cols.is_empty() {
+        crate::scope_policy::validate_inline_explicit_scope(&check_pg, &parsed.scoped_cols)?;
+    }
+
+    let policy_tracker = if !parsed.unscoped {
+        if let Some(policy) = crate::scope_policy::load_scope_policy(parsed.sql.span())? {
+            crate::scope_policy::validate_inline_policy_scope(
+                &check_pg,
+                &policy,
+                parsed.sql.span(),
+            )?;
+            policy.tracker
+        } else {
+            proc_macro2::TokenStream::new()
+        }
+    } else {
+        proc_macro2::TokenStream::new()
+    };
 
     let schema_tracker = crate::schema_check::validate_inline_sql(
         &check_pg,
@@ -559,6 +647,7 @@ fn expand_inline_sql(
 
     Ok(quote! {{
         #schema_tracker
+        #policy_tracker
         #struct_def
         #sql_impl
         impl #impl_generics #core_path::traits::SqlParams<#param_ty> for __ParsqlInline #ty_params {

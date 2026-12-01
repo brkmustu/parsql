@@ -17,11 +17,27 @@ pub struct Config {
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileConfig>,
 
+    #[serde(default)]
+    pub scope: ScopeConfig,
+
     #[serde(skip)]
     pub database_url: Option<String>,
 
     #[serde(skip)]
     pub active_profile: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ScopeConfig {
+    #[serde(default)]
+    pub tables: BTreeMap<String, ScopeColumns>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum ScopeColumns {
+    Single(String),
+    Multiple(Vec<String>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,5 +212,41 @@ impl Config {
     #[must_use]
     pub fn profile_names(&self) -> Vec<String> {
         self.profiles.keys().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_scope_tables_single_and_multiple_columns() {
+        let toml = r#"
+[migrations]
+directory = "migrations"
+
+[scope.tables]
+vaults = "user_id"
+"auth.sessions" = ["tenant_id", "user_id"]
+"#;
+        let cfg: Config = toml::from_str(toml).expect("parsql.toml should deserialize cleanly");
+        assert_eq!(
+            cfg.scope.tables.get("vaults"),
+            Some(&ScopeColumns::Single("user_id".to_string()))
+        );
+        assert_eq!(
+            cfg.scope.tables.get("auth.sessions"),
+            Some(&ScopeColumns::Multiple(vec![
+                "tenant_id".to_string(),
+                "user_id".to_string(),
+            ]))
+        );
+    }
+
+    #[test]
+    fn parses_config_without_scope_section() {
+        let cfg: Config = toml::from_str("[migrations]\ndirectory = \"sql\"\n")
+            .expect("config without [scope] should remain valid");
+        assert!(cfg.scope.tables.is_empty());
     }
 }

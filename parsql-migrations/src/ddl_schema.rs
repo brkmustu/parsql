@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::error::{MigrationError, Result};
 use crate::introspect::{
-    ColumnSchema, DatabaseSchema, ForeignKeySchema, IndexSchema, TableSchema,
+    normalize_sql_type, ColumnSchema, DatabaseSchema, ForeignKeySchema, IndexSchema, TableSchema,
 };
 use crate::loader::load_migrations_from_dir;
 
@@ -792,7 +792,7 @@ fn is_col_constraint_kw(tok: &Tok) -> bool {
     )
 }
 
-fn render_data_type(toks: &[Tok]) -> String {
+fn render_tokens(toks: &[Tok]) -> String {
     let mut raw = String::new();
     for tok in toks {
         match tok {
@@ -818,15 +818,11 @@ fn render_data_type(toks: &[Tok]) -> String {
             }
         }
     }
-    let normalized = raw.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "timestamptz" => "timestamp with time zone".to_string(),
-        "int8" => "bigint".to_string(),
-        "int4" => "integer".to_string(),
-        "int2" => "smallint".to_string(),
-        "bool" => "boolean".to_string(),
-        _ => raw.trim().to_string(),
-    }
+    raw.trim().to_string()
+}
+
+fn render_data_type(toks: &[Tok]) -> String {
+    normalize_sql_type(&render_tokens(toks))
 }
 
 fn scan_until_constraint(toks: &[Tok], start: usize) -> usize {
@@ -890,7 +886,7 @@ fn parse_column_def(
             let def_start = i + 1;
             let def_end = scan_until_constraint(item, def_start);
             if def_start < def_end {
-                col.default_value = Some(render_data_type(&item[def_start..def_end]));
+                col.default_value = Some(render_tokens(&item[def_start..def_end]));
             }
             i = def_end;
         } else if item[i].is_kw("REFERENCES") {
@@ -1071,7 +1067,7 @@ fn apply_alter_column(action: &[Tok], tbl: &mut TableSchema) {
     } else if action.get(j).is_some_and(|t| t.is_kw("SET"))
         && action.get(j + 1).is_some_and(|t| t.is_kw("DEFAULT"))
     {
-        col.default_value = action.get(j + 2..).map(render_data_type);
+        col.default_value = action.get(j + 2..).map(render_tokens);
     } else if action.get(j).is_some_and(|t| t.is_kw("DROP"))
         && action.get(j + 1).is_some_and(|t| t.is_kw("DEFAULT"))
     {

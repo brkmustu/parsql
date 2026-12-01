@@ -318,9 +318,7 @@ impl MigrationEngine {
         let migrations = self.load_migrations()?;
 
         if dry_run {
-            let applied = self
-                .fetch_applied_map_if_available(database_url, kind)
-                .unwrap_or_default();
+            let applied = self.fetch_applied_map_if_available(database_url, kind)?;
             let planned = migrations
                 .into_iter()
                 .filter(|m| !applied.contains_key(&m.version))
@@ -404,14 +402,12 @@ impl MigrationEngine {
         let mut migrations = self.load_migrations()?;
 
         if dry_run {
-            let applied = self
-                .fetch_applied_map_if_available(database_url, kind)
-                .unwrap_or_default();
+            let applied = self.fetch_applied_map_if_available(database_url, kind)?;
             migrations.sort_by_key(|m| std::cmp::Reverse(m.version));
             let planned = migrations
                 .into_iter()
                 .filter(|m| m.version > target_version)
-                .filter(|m| applied.is_empty() || applied.contains_key(&m.version))
+                .filter(|m| applied.contains_key(&m.version))
                 .map(|m| PlannedMigration {
                     version: m.version,
                     name: m.name,
@@ -722,7 +718,9 @@ impl MigrationEngine {
 
 #[cfg(feature = "sqlite")]
 fn strip_sqlite_prefix(url: &str) -> &str {
-    url.strip_prefix("sqlite:").unwrap_or(url)
+    url.strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))
+        .unwrap_or(url)
 }
 
 #[cfg(feature = "sqlite")]
@@ -1024,5 +1022,75 @@ mod tests {
         let only_v2 = engine.lint_since(LintDialect::Sqlite, Some(2)).unwrap();
         assert_eq!(only_v2.len(), 1);
         assert_eq!(only_v2[0].0.version, 2);
+    }
+
+    #[test]
+    fn test_rollback_dry_run_empty_db_and_query_error_propagation() {
+        let dir = TempDir::new().unwrap();
+        let migrations_dir = dir.path().join("migrations");
+        fs::create_dir_all(&migrations_dir).unwrap();
+        fs::write(
+            migrations_dir.join("1_init.up.sql"),
+            "CREATE TABLE items (id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        fs::write(
+            migrations_dir.join("1_init.down.sql"),
+            "DROP TABLE IF EXISTS items;",
+        )
+        .unwrap();
+
+        let engine = MigrationEngine::new(&migrations_dir, MigrationConfig::default());
+
+        // Non-existent SQLite file (0 applied migrations) -> 0 planned rollbacks
+        let missing_db = dir.path().join("missing.db");
+        let missing_url = format!("sqlite:{}", missing_db.display());
+        let dry_missing = engine.rollback(&missing_url, 0, true).unwrap();
+        assert!(dry_missing.dry_run);
+        assert!(dry_missing.planned.is_empty());
+
+        // Existing empty SQLite file without parsql_migrations table (0 applied) -> 0 planned rollbacks
+        let empty_db = dir.path().join("empty.db");
+        let empty_url = format!("sqlite:{}", empty_db.display());
+        let _ = rusqlite::Connection::open(&empty_db).unwrap();
+        let dry_empty = engine.rollback(&empty_url, 0, true).unwrap();
+        assert!(dry_empty.dry_run);
+        assert!(dry_empty.planned.is_empty());
+
+        // Corrupt SQLite file -> DB query error propagates cleanly instead of being swallowed
+        let corrupt_db = dir.path().join("corrupt.db");
+        fs::write(&corrupt_db, b"not a valid sqlite database").unwrap();
+        let corrupt_url = format!("sqlite:{}", corrupt_db.display());
+        let err = engine.rollback(&corrupt_url, 0, true).unwrap_err();
+        assert!(matches!(err, MigrationError::DatabaseError(_)));
+    }
+
+    #[test]
+    fn test_run_dry_run_empty_db_and_query_error_propagation() {
+        let dir = TempDir::new().unwrap();
+        let migrations_dir = dir.path().join("migrations");
+        fs::create_dir_all(&migrations_dir).unwrap();
+        fs::write(
+            migrations_dir.join("1_init.up.sql"),
+            "CREATE TABLE items (id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+
+        let engine = MigrationEngine::new(&migrations_dir, MigrationConfig::default());
+
+        // Existing empty SQLite file without parsql_migrations table -> 1 planned migration
+        let empty_db = dir.path().join("empty.db");
+        let empty_url = format!("sqlite:{}", empty_db.display());
+        let _ = rusqlite::Connection::open(&empty_db).unwrap();
+        let dry_empty = engine.run(&empty_url, None, true).unwrap();
+        assert!(dry_empty.dry_run);
+        assert_eq!(dry_empty.planned.len(), 1);
+
+        // Corrupt SQLite file -> DB query error propagates cleanly instead of being swallowed
+        let corrupt_db = dir.path().join("corrupt.db");
+        fs::write(&corrupt_db, b"not a valid sqlite database").unwrap();
+        let corrupt_url = format!("sqlite:{}", corrupt_db.display());
+        let err = engine.run(&corrupt_url, None, true).unwrap_err();
+        assert!(matches!(err, MigrationError::DatabaseError(_)));
     }
 }

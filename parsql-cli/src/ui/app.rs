@@ -195,16 +195,24 @@ impl App {
                     connected_url,
                     lint_results,
                     dialect,
+                    connection_error,
                 } => {
                     self.is_connected = connected_url.is_some();
                     self.migration_list.set_migrations(statuses);
+                    let count = self.migration_list.items().len();
                     self.migration_detail
                         .sync_preview(self.migration_list.selected(), true);
                     self.lint_report.set_from_results(&lint_results, dialect);
-                    self.status_message = Some(format!(
-                        "Loaded {} migration(s)",
-                        self.migration_list.items().len()
-                    ));
+                    if let Some(err) = connection_error {
+                        self.output_stream.add_warning(format!(
+                            "Database unavailable (showing offline disk migrations): {err}"
+                        ));
+                        self.status_message = Some(format!(
+                            "Offline ({count} local migration(s); DB error: {err})"
+                        ));
+                    } else {
+                        self.status_message = Some(format!("Loaded {count} migration(s)"));
+                    }
                 }
 
                 WorkerResponse::RunFinished { outcome } => {

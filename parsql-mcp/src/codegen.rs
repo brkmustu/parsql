@@ -62,6 +62,8 @@ pub fn generate_rust_code(table: &TableSchema, backend: CodegenBackend) -> Strin
         .or_else(|| table.columns.first());
 
     let pk_name = pk_col.map_or("id", |c| c.name.as_str());
+    let pk_field = sanitize_field_name(pk_name);
+    let pk_param = pk_field.strip_prefix("r#").unwrap_or(&pk_field);
     let pk_rust_type = pk_col.map_or("i64".to_string(), |c| map_sql_type(c, backend, false));
 
     let mut out = String::new();
@@ -77,6 +79,7 @@ pub fn generate_rust_code(table: &TableSchema, backend: CodegenBackend) -> Strin
     for col in &table.columns {
         let rust_ty = map_sql_type(col, backend, true);
         let field = sanitize_field_name(&col.name);
+        write_column_attr_if_needed(&mut out, &col.name, &field);
         let _ = writeln!(out, "    pub {field}: {rust_ty},");
     }
     let _ = writeln!(out, "}}\n");
@@ -102,6 +105,7 @@ pub fn generate_rust_code(table: &TableSchema, backend: CodegenBackend) -> Strin
     for col in &insert_cols {
         let rust_ty = map_sql_type(col, backend, true);
         let field = sanitize_field_name(&col.name);
+        write_column_attr_if_needed(&mut out, &col.name, &field);
         let _ = writeln!(out, "    pub {field}: {rust_ty},");
     }
     let _ = writeln!(out, "}}\n");
@@ -110,9 +114,9 @@ pub fn generate_rust_code(table: &TableSchema, backend: CodegenBackend) -> Strin
     let _ = writeln!(out, "#[derive(Queryable, SqlParams, Debug, Clone)]");
     let _ = writeln!(out, "#[table(\"{table_attr}\")]");
     let _ = writeln!(out, "#[result({entity_name})]");
-    let _ = writeln!(out, "#[where_clause(\"{pk_name} = :{pk_name}\")]");
+    let _ = writeln!(out, "#[where_clause(\"{pk_name} = :{pk_param}\")]");
     let _ = writeln!(out, "pub struct Get{entity_name}ById {{");
-    let _ = writeln!(out, "    pub {}: {pk_rust_type},", sanitize_field_name(pk_name));
+    let _ = writeln!(out, "    pub {pk_field}: {pk_rust_type},");
     let _ = writeln!(out, "}}\n");
 
     // 4. Update struct (if non-PK columns exist)
@@ -127,12 +131,14 @@ pub fn generate_rust_code(table: &TableSchema, backend: CodegenBackend) -> Strin
         let _ = writeln!(out, "#[derive(Updateable, UpdateParams, Debug, Clone)]");
         let _ = writeln!(out, "#[table(\"{table_attr}\")]");
         let _ = writeln!(out, "#[update(\"{update_list}\")]");
-        let _ = writeln!(out, "#[where_clause(\"{pk_name} = :{pk_name}\")]");
+        let _ = writeln!(out, "#[where_clause(\"{pk_name} = :{pk_param}\")]");
         let _ = writeln!(out, "pub struct Update{entity_name} {{");
-        let _ = writeln!(out, "    pub {}: {pk_rust_type},", sanitize_field_name(pk_name));
+        write_column_attr_if_needed(&mut out, pk_name, &pk_field);
+        let _ = writeln!(out, "    pub {pk_field}: {pk_rust_type},");
         for col in &non_pk_cols {
             let rust_ty = map_sql_type(col, backend, true);
             let field = sanitize_field_name(&col.name);
+            write_column_attr_if_needed(&mut out, &col.name, &field);
             let _ = writeln!(out, "    pub {field}: {rust_ty},");
         }
         let _ = writeln!(out, "}}\n");
@@ -141,9 +147,9 @@ pub fn generate_rust_code(table: &TableSchema, backend: CodegenBackend) -> Strin
     // 5. Delete struct
     let _ = writeln!(out, "#[derive(Deletable, SqlParams, Debug, Clone)]");
     let _ = writeln!(out, "#[table(\"{table_attr}\")]");
-    let _ = writeln!(out, "#[where_clause(\"{pk_name} = :{pk_name}\")]");
+    let _ = writeln!(out, "#[where_clause(\"{pk_name} = :{pk_param}\")]");
     let _ = writeln!(out, "pub struct Delete{entity_name} {{");
-    let _ = writeln!(out, "    pub {}: {pk_rust_type},", sanitize_field_name(pk_name));
+    let _ = writeln!(out, "    pub {pk_field}: {pk_rust_type},");
     let _ = writeln!(out, "}}\n");
 
     // 6. Dynamic Filter struct
@@ -165,6 +171,7 @@ pub fn generate_rust_code(table: &TableSchema, backend: CodegenBackend) -> Strin
     for col in table.columns.iter().filter(|c| !is_vector_col(c)).take(4) {
         let base_ty = map_sql_type(col, backend, false);
         let field = sanitize_field_name(&col.name);
+        write_column_attr_if_needed(&mut out, &col.name, &field);
         if base_ty == "String" {
             let _ = writeln!(out, "    #[filter(op = \"ilike\")]");
         }
@@ -237,10 +244,15 @@ fn map_sql_type(col: &ColumnSchema, backend: CodegenBackend, wrap_nullable: bool
         }
     } else if dt.contains("bool") {
         "bool"
-    } else if dt.contains("double") || dt.contains("float8") || dt == "real" || dt.contains("numeric") || dt.contains("decimal") {
-        "f64"
-    } else if dt.contains("float4") {
+    } else if dt.contains("float4") || (backend.is_postgres_family() && dt == "real") {
         "f32"
+    } else if dt.contains("double")
+        || dt.contains("float8")
+        || dt == "real"
+        || dt.contains("numeric")
+        || dt.contains("decimal")
+    {
+        "f64"
     } else if dt.contains("bytea") || dt.contains("blob") {
         "Vec<u8>"
     } else {
@@ -282,11 +294,103 @@ fn singularize(name: &str) -> String {
     }
 }
 
+fn write_column_attr_if_needed(out: &mut String, col_name: &str, field: &str) {
+    if field != col_name && !field.starts_with("r#") {
+        let _ = writeln!(out, "    #[column(\"{col_name}\")]");
+    }
+}
+
 fn sanitize_field_name(name: &str) -> String {
     match name {
-        "type" | "match" | "ref" | "mod" | "impl" | "trait" | "struct" | "enum" => {
+        "self" | "Self" | "super" | "crate" => format!("{name}_"),
+        "as" | "async" | "await" | "break" | "const" | "continue" | "else" | "enum"
+        | "extern" | "false" | "fn" | "for" | "gen" | "if" | "impl" | "in" | "let" | "loop"
+        | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "static" | "struct"
+        | "trait" | "true" | "type" | "unsafe" | "use" | "where" | "while" | "dyn"
+        | "abstract" | "become" | "box" | "do" | "final" | "macro" | "override" | "priv"
+        | "try" | "typeof" | "unsized" | "virtual" | "yield" => {
             format!("r#{name}")
         }
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_handles_gen_and_self_keywords() {
+        assert_eq!(sanitize_field_name("gen"), "r#gen");
+        assert_eq!(sanitize_field_name("self"), "self_");
+        assert_eq!(sanitize_field_name("Self"), "Self_");
+        assert_eq!(sanitize_field_name("super"), "super_");
+        assert_eq!(sanitize_field_name("crate"), "crate_");
+        assert_eq!(sanitize_field_name("email"), "email");
+    }
+
+    #[test]
+    fn codegen_emits_column_attr_for_self_and_raw_ident_for_gen() {
+        let table = TableSchema {
+            schema: "public".to_string(),
+            name: "nodes".to_string(),
+            columns: vec![
+                ColumnSchema {
+                    name: "self".to_string(),
+                    data_type: "bigint".to_string(),
+                    nullable: false,
+                    default_value: None,
+                    is_primary_key: true,
+                },
+                ColumnSchema {
+                    name: "gen".to_string(),
+                    data_type: "text".to_string(),
+                    nullable: false,
+                    default_value: None,
+                    is_primary_key: false,
+                },
+                ColumnSchema {
+                    name: "super".to_string(),
+                    data_type: "text".to_string(),
+                    nullable: true,
+                    default_value: None,
+                    is_primary_key: false,
+                },
+            ],
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+        };
+
+        let code = generate_rust_code(&table, CodegenBackend::Postgres);
+
+        // `self` -> `#[column("self")]` + `pub self_: i64`
+        assert!(
+            code.contains("    #[column(\"self\")]\n    pub self_: i64,"),
+            "expected #[column(\"self\")] above pub self_: i64 in:\n{code}"
+        );
+        // `gen` -> `pub r#gen: String` without `#[column("gen")]`
+        assert!(
+            code.contains("    pub r#gen: String,"),
+            "expected pub r#gen: String in:\n{code}"
+        );
+        assert!(
+            !code.contains("#[column(\"gen\")]"),
+            "did not expect #[column(\"gen\")] for raw identifier in:\n{code}"
+        );
+        // `super` -> `#[column("super")]` in FromRow/Insertable/Updateable/Filterable
+        assert!(
+            code.contains("    #[column(\"super\")]\n    pub super_: Option<String>,"),
+            "expected #[column(\"super\")] above pub super_: Option<String> in:\n{code}"
+        );
+        assert!(
+            code.contains("    #[column(\"super\")]\n    #[filter(op = \"ilike\")]\n    pub super_: Option<String>,"),
+            "expected #[column(\"super\")] above filter field in:\n{code}"
+        );
+        // `#[where_clause("self = :self_")]` for PK named `self`
+        assert_eq!(
+            code.matches("#[where_clause(\"self = :self_\")]").count(),
+            3,
+            "expected #[where_clause(\"self = :self_\")] in GetById, Update, and Delete:\n{code}"
+        );
     }
 }

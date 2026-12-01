@@ -23,8 +23,9 @@ pub use rusqlite::{Connection, Row as SqliteRow, Transaction};
 
 pub use crud_ops::{
     count, delete, exec, exists, fetch, fetch_all, fetch_exists, fetch_one_opt, fetch_optional,
-    fetch_scalar, fetch_scalar_opt, filter, insert, insert_many, insert_returning, select,
-    select_all, update, update_optimistic, update_returning, update_returning_opt,
+    fetch_scalar, fetch_scalar_opt, fetch_scalars, filter, insert, insert_many,
+    insert_many_returning, insert_returning, select, select_all, update, update_optimistic,
+    update_returning, update_returning_opt,
 };
 pub use macros::*;
 pub use transactional_ops as transactional;
@@ -35,9 +36,9 @@ pub mod prelude {
     pub use crate::async_ops::{AsyncCrudOps, AsyncSqliteConn, AsyncSqlitePool};
     pub use crate::crud_ops::{
         count, delete, exec, exists, fetch, fetch_all, fetch_exists, fetch_one_opt,
-        fetch_optional, fetch_scalar, fetch_scalar_opt, filter, insert, insert_many,
-        insert_returning, select, select_all, update, update_optimistic, update_returning,
-        update_returning_opt,
+        fetch_optional, fetch_scalar, fetch_scalar_opt, fetch_scalars, filter, insert, insert_many,
+        insert_many_returning, insert_returning, select, select_all, update, update_optimistic,
+        update_returning, update_returning_opt,
     };
     pub use crate::macros::*;
     pub use crate::pragmas::SqlitePragmas;

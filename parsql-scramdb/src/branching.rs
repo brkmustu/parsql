@@ -64,7 +64,7 @@ pub async fn create_branch(client: &Client, branch: &str, source: &str) -> Resul
     client
         .batch_execute(&sql)
         .await
-        .map_err(|e| ParsqlError::Database(e.to_string()))
+        .map_err(crate::client::map_pg_err)
 }
 
 /// Creates a point-in-time recovery (PITR) clone branch `branch` from `source` at `timestamp`.
@@ -79,7 +79,7 @@ pub async fn create_branch_at(
     client
         .batch_execute(&sql)
         .await
-        .map_err(|e| ParsqlError::Database(e.to_string()))
+        .map_err(crate::client::map_pg_err)
 }
 
 /// Drops a branch database.
@@ -89,7 +89,7 @@ pub async fn drop_branch(client: &Client, branch: &str) -> Result<()> {
     client
         .batch_execute(&sql)
         .await
-        .map_err(|e| ParsqlError::Database(e.to_string()))
+        .map_err(crate::client::map_pg_err)
 }
 
 /// Drops a branch database if it exists.
@@ -99,5 +99,5 @@ pub async fn drop_branch_if_exists(client: &Client, branch: &str) -> Result<()> 
     client
         .batch_execute(&sql)
         .await
-        .map_err(|e| ParsqlError::Database(e.to_string()))
+        .map_err(crate::client::map_pg_err)
 }

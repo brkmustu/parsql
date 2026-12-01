@@ -31,6 +31,29 @@ pub(crate) fn decode_first_col<S: for<'a> FromSql<'a>>(row: &Row) -> ParsqlResul
         })
 }
 
+pub(crate) fn collect_pg_batch_params<'p, T>(
+    chunk: &'p [T],
+    col_count: usize,
+) -> ParsqlResult<parsql_core::traits::ParamBatch<'p, dyn ToSql + Sync + 'p>>
+where
+    T: SqlParams<dyn ToSql + Sync + 'p>,
+{
+    let mut params = parsql_core::traits::ParamBatch::with_capacity(chunk.len() * col_count);
+    for entity in chunk {
+        entity.write_params(&mut params)?;
+    }
+    Ok(params)
+}
+
+pub(crate) fn require_returning_sql<T: SqlInsert<Postgres>>() -> ParsqlResult<&'static str> {
+    T::RETURNING_SQL.ok_or_else(|| {
+        ParsqlError::InvalidQuery(
+            "insert_many_returning requires #[returning(\"...\")] on #[derive(Insertable)]"
+                .to_string(),
+        )
+    })
+}
+
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __impl_tokio_pg_crud_ops {
@@ -97,10 +120,7 @@ macro_rules! __impl_tokio_pg_crud_ops {
                     )?;
                     parsql_core::trace_sql!(&sql, dialect = "postgres", batch_rows = chunk.len());
 
-                    let mut params = parsql_core::traits::ParamBatch::with_capacity(chunk.len() * col_count);
-                    for entity in chunk {
-                        entity.write_params(&mut params)?;
-                    }
+                    let params = $crate::crud_ops::collect_pg_batch_params(chunk, col_count)?;
                     let refs = params.as_refs();
 
                     let affected = tokio_postgres::GenericClient::execute(self, &sql, refs.as_slice())
@@ -110,6 +130,44 @@ macro_rules! __impl_tokio_pg_crud_ops {
                 }
 
                 Ok(total_affected)
+            }
+
+            async fn insert_many_returning<'p, T, R>(&self, entities: &'p [T]) -> ParsqlResult<Vec<R>>
+            where
+                T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+                R: FromRow<Row, Error = ParsqlError> + Send,
+            {
+                let returning_sql = $crate::crud_ops::require_returning_sql::<T>()?;
+                if entities.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                let col_count = T::COLUMNS.len().max(1);
+                let chunk_size = ($crate::crud_ops::PG_MAX_BATCH_PARAMS / col_count).max(1);
+                let mut results = Vec::with_capacity(entities.len());
+
+                for chunk in entities.chunks(chunk_size) {
+                    let sql = parsql_core::query::build_insert_many_returning_sql::<Postgres>(
+                        T::TABLE_SQL,
+                        T::COLUMNS,
+                        chunk.len(),
+                        T::ON_CONFLICT_SQL,
+                        returning_sql,
+                    )?;
+                    parsql_core::trace_sql!(&sql, dialect = "postgres", batch_rows = chunk.len());
+
+                    let params = $crate::crud_ops::collect_pg_batch_params(chunk, col_count)?;
+                    let refs = params.as_refs();
+
+                    let rows = tokio_postgres::GenericClient::query(self, &sql, refs.as_slice())
+                        .await
+                        .map_err($crate::crud_ops::map_pg_err)?;
+                    for row in &rows {
+                        results.push(R::from_row(row)?);
+                    }
+                }
+
+                Ok(results)
             }
 
             async fn update<'p, T>(&self, entity: &'p T) -> ParsqlResult<u64>
@@ -241,6 +299,21 @@ macro_rules! __impl_tokio_pg_crud_ops {
                 row.as_ref().map($crate::crud_ops::decode_first_col).transpose()
             }
 
+            async fn fetch_scalars<'p, P>(&self, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+            where
+                P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+                P::Result: for<'a> FromSql<'a> + Send,
+            {
+                let sql = P::SQL;
+                parsql_core::trace_sql!(sql, dialect = "postgres");
+                let query_params = params.params()?;
+                let refs = query_params.as_refs();
+                let rows = tokio_postgres::GenericClient::query(self, sql, refs.as_slice())
+                    .await
+                    .map_err($crate::crud_ops::map_pg_err)?;
+                rows.iter().map($crate::crud_ops::decode_first_col).collect()
+            }
+
             async fn fetch_exists<'p, P>(&self, params: &'p P) -> ParsqlResult<bool>
             where
                 P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
@@ -369,6 +442,21 @@ where
     CrudOps::insert_many(client, entities).await
 }
 
+/// Inserts multiple records in chunked multi-row `INSERT ... RETURNING` batches and decodes all
+/// returned rows.
+///
+/// Requires `#[returning("...")]` on `T`'s `#[derive(Insertable)]`.
+pub async fn insert_many_returning<'p, T, R>(
+    client: &Client,
+    entities: &'p [T],
+) -> ParsqlResult<Vec<R>>
+where
+    T: SqlInsert<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    R: FromRow<Row, Error = ParsqlError> + Send,
+{
+    CrudOps::insert_many_returning(client, entities).await
+}
+
 /// Updates records and returns the number of affected rows.
 pub async fn update<'p, T>(client: &Client, entity: &'p T) -> ParsqlResult<u64>
 where
@@ -477,6 +565,15 @@ where
     P::Result: for<'a> FromSql<'a> + Send,
 {
     CrudOps::fetch_scalar_opt(client, params).await
+}
+
+/// Executes a static query and decodes the first column of all matching rows into `Vec<P::Result>`.
+pub async fn fetch_scalars<'p, P>(client: &Client, params: &'p P) -> ParsqlResult<Vec<P::Result>>
+where
+    P: SqlQuery<Postgres> + SqlParams<dyn ToSql + Sync + 'p> + Sync,
+    P::Result: for<'a> FromSql<'a> + Send,
+{
+    CrudOps::fetch_scalars(client, params).await
 }
 
 /// Executes a static query and returns `true` if at least one row matched.

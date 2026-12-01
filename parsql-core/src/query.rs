@@ -118,6 +118,76 @@ impl Pagination {
     }
 }
 
+/// Keyset (seek/cursor) pagination parameters for deterministic O(log N) paging without `OFFSET`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Keyset<K> {
+    /// Exclusive lower/upper cursor boundary returned by the previous page (`None` for the first page).
+    pub after: Option<K>,
+    /// Maximum number of rows to fetch in this slice.
+    pub limit: u64,
+}
+
+impl<K> Keyset<K> {
+    /// Creates a [`Keyset`] requesting the first `limit` rows with no cursor boundary.
+    #[must_use]
+    pub const fn first(limit: u64) -> Self {
+        Self { after: None, limit }
+    }
+
+    /// Creates a [`Keyset`] requesting up to `limit` rows strictly after `cursor`.
+    #[must_use]
+    pub const fn after(cursor: K, limit: u64) -> Self {
+        Self {
+            after: Some(cursor),
+            limit,
+        }
+    }
+
+    /// Returns a copy configured with `limit + 1` so callers can detect `has_more`
+    /// via [`CursorPage::from_fetched`] without an extra `COUNT(*)` query.
+    #[must_use]
+    pub const fn for_cursor_page(mut self) -> Self {
+        self.limit = self.limit.saturating_add(1);
+        self
+    }
+}
+
+/// Result page produced by [`Keyset::for_cursor_page`] + [`CursorPage::from_fetched`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorPage<T> {
+    /// Items belonging to the current page (at most the requested `limit`).
+    pub items: Vec<T>,
+    /// `true` when at least one additional row exists beyond [`Self::items`].
+    pub has_more: bool,
+}
+
+impl<T> CursorPage<T> {
+    /// Constructs a [`CursorPage`] from `rows` fetched using [`Keyset::for_cursor_page`],
+    /// truncating to `limit` and recording whether additional rows exist.
+    #[must_use]
+    pub fn from_fetched(mut rows: Vec<T>, limit: u64) -> Self {
+        let max_len = usize::try_from(limit).unwrap_or(usize::MAX);
+        let has_more = rows.len() > max_len;
+        if has_more {
+            rows.truncate(max_len);
+        }
+        Self {
+            items: rows,
+            has_more,
+        }
+    }
+
+    /// Extracts the next page cursor from the last item in [`Self::items`] when [`Self::has_more`] is `true`.
+    #[must_use]
+    pub fn next_cursor<K>(&self, extract: impl FnOnce(&T) -> K) -> Option<K> {
+        if self.has_more {
+            self.items.last().map(extract)
+        } else {
+            None
+        }
+    }
+}
+
 /// Single-buffer SQL builder parameterized by [`Dialect`].
 ///
 /// Tracks 1-based parameter numbering and `WHERE` / `AND` chaining without
@@ -284,10 +354,91 @@ impl<D: Dialect> SqlBuffer<D> {
     pub fn push_pagination(&mut self, pagination: Pagination) {
         if let Some(limit) = pagination.limit {
             let _ = write!(self.sql, " LIMIT {limit}");
+        } else if pagination.offset.is_some() && D::requires_limit_for_offset() {
+            self.sql.push_str(" LIMIT -1");
         }
         if let Some(offset) = pagination.offset {
             let _ = write!(self.sql, " OFFSET {offset}");
         }
+    }
+
+    /// Appends a keyset cursor comparison (`WHERE` / `AND`) for 1 or more keyset columns.
+    ///
+    /// Emits `"col" > $1` (or `<`) for a single column and SQL row-value tuples
+    /// `("col1", "col2") > ($1, $2)` for composite cursors.
+    pub fn push_keyset_condition(
+        &mut self,
+        columns: &[&str],
+        direction: SortDirection,
+    ) -> Result<Vec<usize>> {
+        if columns.is_empty() {
+            return Err(ParsqlError::InvalidQuery(
+                "push_keyset_condition requires at least one column".to_string(),
+            ));
+        }
+        for col in columns {
+            validate_identifier(col)?;
+        }
+
+        self.push_where_or_and();
+        let op = match direction {
+            SortDirection::Asc => " > ",
+            SortDirection::Desc => " < ",
+        };
+
+        let mut indices = Vec::with_capacity(columns.len());
+        if columns.len() == 1 {
+            D::write_quoted_ident(&mut self.sql, columns[0])?;
+            self.sql.push_str(op);
+            indices.push(self.push_placeholder());
+        } else {
+            self.sql.push('(');
+            for (i, col) in columns.iter().enumerate() {
+                if i > 0 {
+                    self.sql.push_str(", ");
+                }
+                D::write_quoted_ident(&mut self.sql, col)?;
+            }
+            self.sql.push(')');
+            self.sql.push_str(op);
+            self.sql.push('(');
+            for i in 0..columns.len() {
+                if i > 0 {
+                    self.sql.push_str(", ");
+                }
+                indices.push(self.push_placeholder());
+            }
+            self.sql.push(')');
+        }
+        Ok(indices)
+    }
+
+    /// Appends a deterministic multi-column `ORDER BY "col1" DIR, ...` clause for keyset paging.
+    pub fn push_keyset_order_by(
+        &mut self,
+        columns: &[&str],
+        direction: SortDirection,
+    ) -> Result<()> {
+        if columns.is_empty() {
+            return Err(ParsqlError::InvalidQuery(
+                "push_keyset_order_by requires at least one column".to_string(),
+            ));
+        }
+        for col in columns {
+            validate_identifier(col)?;
+        }
+
+        self.sql.push_str(" ORDER BY ");
+        let dir_sql = direction.as_sql();
+        for (i, col) in columns.iter().enumerate() {
+            if i > 0 {
+                self.sql.push_str(", ");
+            }
+            D::write_quoted_ident(&mut self.sql, col)?;
+            self.sql.push(' ');
+            self.sql.push_str(dir_sql);
+        }
+        Ok(())
     }
 
     /// Returns the number of parameter placeholders emitted so far.
@@ -378,6 +529,30 @@ pub fn build_insert_many_sql<D: Dialect>(
     }
 
     Ok(buf.finish())
+}
+
+/// Builds a multi-row `INSERT INTO ... VALUES (...), (...) [ON CONFLICT ...] RETURNING ...`
+/// SQL statement for `D`.
+///
+/// Returns [`ParsqlError::InvalidQuery`] when `columns` is empty, `row_count == 0`, or
+/// `returning_sql` is empty/whitespace.
+pub fn build_insert_many_returning_sql<D: Dialect>(
+    table_sql: &str,
+    columns: &[&str],
+    row_count: usize,
+    on_conflict_sql: Option<&str>,
+    returning_sql: &str,
+) -> Result<String> {
+    let trimmed_returning = returning_sql.trim();
+    if trimmed_returning.is_empty() {
+        return Err(ParsqlError::InvalidQuery(
+            "insert_many_returning requires a non-empty RETURNING clause".to_string(),
+        ));
+    }
+    let mut sql = build_insert_many_sql::<D>(table_sql, columns, row_count, on_conflict_sql)?;
+    sql.push(' ');
+    sql.push_str(trimmed_returning);
+    Ok(sql)
 }
 
 /// Zero-`unsafe` fixed-capacity compile-time SQL string builder for constructing
@@ -596,5 +771,29 @@ mod tests {
         assert_eq!(SQL, expected);
         assert_eq!(LEN, expected.len());
         assert_eq!(BUF.len(), expected.len());
+    }
+
+    #[test]
+    fn test_push_pagination_sqlite_offset_without_limit() {
+        use super::{Pagination, SqlBuffer};
+        use crate::dialect::{Postgres, Sqlite};
+
+        let mut sq: SqlBuffer<Sqlite> = SqlBuffer::new();
+        sq.push_raw("SELECT * FROM \"users\"");
+        sq.push_pagination(Pagination::new(None, Some(25)));
+        assert_eq!(sq.finish(), "SELECT * FROM \"users\" LIMIT -1 OFFSET 25");
+
+        let mut pg: SqlBuffer<Postgres> = SqlBuffer::new();
+        pg.push_raw("SELECT * FROM \"users\"");
+        pg.push_pagination(Pagination::new(None, Some(25)));
+        assert_eq!(pg.finish(), "SELECT * FROM \"users\" OFFSET 25");
+
+        let mut sq_both: SqlBuffer<Sqlite> = SqlBuffer::new();
+        sq_both.push_raw("SELECT * FROM \"users\"");
+        sq_both.push_pagination(Pagination::new(Some(10), Some(25)));
+        assert_eq!(
+            sq_both.finish(),
+            "SELECT * FROM \"users\" LIMIT 10 OFFSET 25"
+        );
     }
 }
