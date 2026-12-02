@@ -122,7 +122,7 @@ impl MigrationRunner {
         self.migrations.sort_by_key(|m| m.version());
         self.validate_migrations()?;
 
-        let applied = self.get_applied_migrations(conn)?;
+        let mut applied = self.get_applied_migrations(conn)?;
 
         for migration in &self.migrations {
             let version = migration.version();
@@ -156,7 +156,12 @@ impl MigrationRunner {
 
             let result = self.execute_migration(conn, migration.as_ref(), &mut report);
 
-            if result.is_err() && self.config.stop_on_error {
+            if result.is_ok() {
+                let mut details = MigrationDetails::new(version, migration.name().to_string());
+                details.checksum = Some(migration.checksum());
+                details.mark_applied(0);
+                applied.insert(version, details);
+            } else if self.config.stop_on_error {
                 report.complete();
                 return Ok(report);
             }

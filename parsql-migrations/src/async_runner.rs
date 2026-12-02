@@ -101,6 +101,27 @@ impl AsyncMigrationRunner {
     }
 
     #[cfg(feature = "tokio-postgres")]
+    fn verify_applied_checksum(
+        &self,
+        migration: &SqlFileMigration,
+        rec: &MigrationRecord,
+    ) -> Result<()> {
+        if self.config.verify_checksums
+            && let Some(ref stored) = rec.checksum
+        {
+            let actual = migration.checksum();
+            if stored != &actual {
+                return Err(MigrationError::ChecksumMismatch {
+                    version: migration.version,
+                    expected: stored.clone(),
+                    actual,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "tokio-postgres")]
     async fn run_to_locked(
         &mut self,
         client: &mut Client,
@@ -116,23 +137,12 @@ impl AsyncMigrationRunner {
         self.migrations.sort_by_key(|m| m.version);
         self.validate_migrations()?;
 
-        let applied = self.query_applied_map(client).await?;
+        let mut applied = self.query_applied_map(client).await?;
 
         for migration in &self.migrations {
             let version = migration.version;
             if let Some(rec) = applied.get(&version) {
-                if self.config.verify_checksums
-                    && let Some(ref stored) = rec.checksum
-                {
-                    let actual = migration.checksum();
-                    if stored != &actual {
-                        return Err(MigrationError::ChecksumMismatch {
-                            version,
-                            expected: stored.clone(),
-                            actual,
-                        });
-                    }
-                }
+                self.verify_applied_checksum(migration, rec)?;
                 report.add_skipped(version);
                 continue;
             }
@@ -148,62 +158,56 @@ impl AsyncMigrationRunner {
             }
 
             let start = Instant::now();
-            match self
+            let err_opt: Option<MigrationError> = match self
                 .apply_single_migration_with_retry(client, migration, start)
                 .await
             {
                 Ok(()) => {
                     let elapsed = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+                    applied.insert(
+                        version,
+                        MigrationRecord {
+                            version,
+                            name: migration.name.clone(),
+                            applied_at: Utc::now(),
+                            checksum: Some(migration.checksum()),
+                            execution_time_ms: Some(elapsed),
+                        },
+                    );
                     report.add_success(MigrationResult::success(
                         version,
                         migration.name.clone(),
                         elapsed,
                     ));
+                    None
                 }
                 Err(ApplyOutcome::DuplicateVersion(err)) => {
                     // Concurrent runner won the race to apply this version (for example when
                     // advisory locks are unsupported on ScramDB). Re-verify checksum and skip.
                     let refreshed = self.query_applied_map(client).await?;
                     if let Some(rec) = refreshed.get(&version) {
-                        if self.config.verify_checksums
-                            && let Some(ref stored) = rec.checksum
-                        {
-                            let actual = migration.checksum();
-                            if stored != &actual {
-                                return Err(MigrationError::ChecksumMismatch {
-                                    version,
-                                    expected: stored.clone(),
-                                    actual,
-                                });
-                            }
-                        }
+                        self.verify_applied_checksum(migration, rec)?;
+                        applied.insert(version, rec.clone());
                         report.add_skipped(version);
+                        None
                     } else {
-                        let elapsed = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
-                        report.add_failure(MigrationResult::failure(
-                            version,
-                            migration.name.clone(),
-                            err.to_string(),
-                            elapsed,
-                        ));
-                        if self.config.stop_on_error {
-                            report.complete();
-                            return Ok(report);
-                        }
+                        Some(err)
                     }
                 }
-                Err(ApplyOutcome::Fatal(e) | ApplyOutcome::Retryable(e)) => {
-                    let elapsed = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
-                    report.add_failure(MigrationResult::failure(
-                        version,
-                        migration.name.clone(),
-                        e.to_string(),
-                        elapsed,
-                    ));
-                    if self.config.stop_on_error {
-                        report.complete();
-                        return Ok(report);
-                    }
+                Err(ApplyOutcome::Fatal(e) | ApplyOutcome::Retryable(e)) => Some(e),
+            };
+
+            if let Some(err) = err_opt {
+                let elapsed = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+                report.add_failure(MigrationResult::failure(
+                    version,
+                    migration.name.clone(),
+                    err.to_string(),
+                    elapsed,
+                ));
+                if self.config.stop_on_error {
+                    report.complete();
+                    return Ok(report);
                 }
             }
         }
@@ -917,5 +921,48 @@ mod tests {
         let statuses = runner.status_sqlite_pool(&pool).await.unwrap();
         assert_eq!(statuses.len(), 2);
         assert!(statuses.iter().all(|s| s.applied));
+    }
+
+    #[cfg(feature = "tokio-postgres")]
+    #[test]
+    fn test_check_gap_tracks_sequentially_applied_versions() {
+        let migrations = vec![
+            SqlFileMigration::embedded(1, "init", "SELECT 1;"),
+            SqlFileMigration::embedded(2, "second", "SELECT 2;"),
+            SqlFileMigration::embedded(3, "third", "SELECT 3;"),
+        ];
+        let mut applied = HashMap::new();
+        applied.insert(
+            1,
+            MigrationRecord {
+                version: 1,
+                name: "init".to_string(),
+                applied_at: Utc::now(),
+                checksum: None,
+                execution_time_ms: Some(1),
+            },
+        );
+
+        // v2 follows existing v1 directly: allowed.
+        assert!(check_gap(2, &migrations, &applied).is_ok());
+
+        // Without inserting v2, v3 triggers a real gap on v2.
+        assert!(matches!(
+            check_gap(3, &migrations, &applied),
+            Err(MigrationError::MigrationGap(2))
+        ));
+
+        // Once v2 is inserted into applied in the same run loop, v3 proceeds cleanly.
+        applied.insert(
+            2,
+            MigrationRecord {
+                version: 2,
+                name: "second".to_string(),
+                applied_at: Utc::now(),
+                checksum: None,
+                execution_time_ms: Some(1),
+            },
+        );
+        assert!(check_gap(3, &migrations, &applied).is_ok());
     }
 }

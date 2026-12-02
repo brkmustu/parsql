@@ -1093,4 +1093,41 @@ mod tests {
         let err = engine.run(&corrupt_url, None, true).unwrap_err();
         assert!(matches!(err, MigrationError::DatabaseError(_)));
     }
+
+    #[test]
+    fn test_sequential_pending_migrations_after_existing_baseline_do_not_trigger_gap() {
+        let dir = TempDir::new().unwrap();
+        let migrations_dir = dir.path().join("migrations");
+        fs::create_dir_all(&migrations_dir).unwrap();
+        fs::write(
+            migrations_dir.join("1_init.sql"),
+            "CREATE TABLE t1 (id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+
+        let db_path = dir.path().join("sequential.db");
+        let db_url = format!("sqlite:{}", db_path.display());
+        let engine = MigrationEngine::new(&migrations_dir, MigrationConfig::default());
+
+        let rep1 = engine.run(&db_url, None, false).unwrap().report.unwrap();
+        assert_eq!(rep1.successful_count(), 1);
+
+        // Add two pending migrations at once after v1 is already applied.
+        fs::write(
+            migrations_dir.join("2_second.sql"),
+            "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        fs::write(
+            migrations_dir.join("3_third.sql"),
+            "CREATE TABLE t3 (id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+
+        let rep2 = engine.run(&db_url, None, false).unwrap().report.unwrap();
+        assert_eq!(rep2.skipped, vec![1]);
+        assert_eq!(rep2.successful_count(), 2);
+        assert_eq!(rep2.successful[0].version, 2);
+        assert_eq!(rep2.successful[1].version, 3);
+    }
 }
