@@ -2,6 +2,17 @@
 
 All notable changes to the `parsql` workspace are documented in this file.
 
+## [0.6.2] - Unreleased
+
+### Added
+- **Atomic, Domain-Error-Friendly Transactions (`with_transaction`, `with_transaction_with`, `with_transaction_err`):**
+  - Added `with_transaction` and zero-clone borrowed-context `with_transaction_with` across `parsql-deadpool-postgres`, `parsql-tokio-postgres`, and `parsql-scramdb` (supporting custom `E: From<ParsqlError>` domain errors, automatic commit on `Ok` and rollback on `Err`, and `Send` futures with non-`'static` borrowed caller tuples such as `(&state, &user_id, &payload)`).
+  - Re-exported `with_transaction` / `with_transaction_with` from crate roots, `prelude`, and `transactional` modules (plus `pool_with_transaction` / `pool_with_transaction_with`, `pool::*`, and `pool_transactional::*` under `parsql-scramdb`'s `pool` feature).
+  - Added synchronous `with_transaction_err` (`parsql_sqlite`, `prelude`, `transactional`) and asynchronous `AsyncSqlitePool::with_transaction_err` in `parsql-sqlite`.
+- **Compile-Time `schema_check` Support for `UPDATE ... FROM ...` and `UNNEST(...) AS alias(col1, col2)`:**
+  - Extended `TableBinding` with optional `virtual_columns` parsed from column-alias lists on `UNNEST(...) AS v(col1, col2)` (including `WITH ORDINALITY`) and parenthesized subqueries `(...) AS v(col1, col2)`.
+  - Added full `UPDATE ... FROM ...` validation in `check_inline_sql_against_snapshot` (`parsql-macros::schema_check::sql_parser`) covering `SET` LHS/RHS expressions, `FROM`/`JOIN`/`ON`/`USING` bindings, `WHERE` predicates, and `RETURNING` projections.
+
 ## [0.6.1] - 2026-12-01
 
 ### Added

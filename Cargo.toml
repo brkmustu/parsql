@@ -26,7 +26,7 @@ rust-version = "1.88"
 categories = ["database", "asynchronous"]
 keywords = ["database", "async", "postgres", "sqlite", "scramdb"]
 repository = "https://github.com/brkmustu/parsql"
-version = "0.6.1"
+version = "0.6.2"
 license = "MIT OR Apache-2.0"
 
 [package]
@@ -65,14 +65,14 @@ schema-check = ["parsql-macros/schema-check"]
 schema-check-live = ["parsql-macros/schema-check-live"]
 
 [workspace.dependencies]
-parsql-core = { path = "parsql-core", version = "0.6.1" }
-parsql-macros = { path = "parsql-macros", version = "0.6.1" }
-parsql-migrations = { path = "parsql-migrations", version = "0.6.1" }
-parsql-sqlite = { path = "parsql-sqlite", version = "0.6.1" }
-parsql-postgres = { path = "parsql-postgres", version = "0.6.1" }
-parsql-tokio-postgres = { path = "parsql-tokio-postgres", version = "0.6.1" }
-parsql-deadpool-postgres = { path = "parsql-deadpool-postgres", version = "0.6.1" }
-parsql-scramdb = { path = "parsql-scramdb", version = "0.6.1" }
+parsql-core = { path = "parsql-core", version = "0.6.2" }
+parsql-macros = { path = "parsql-macros", version = "0.6.2" }
+parsql-migrations = { path = "parsql-migrations", version = "0.6.2" }
+parsql-sqlite = { path = "parsql-sqlite", version = "0.6.2" }
+parsql-postgres = { path = "parsql-postgres", version = "0.6.2" }
+parsql-tokio-postgres = { path = "parsql-tokio-postgres", version = "0.6.2" }
+parsql-deadpool-postgres = { path = "parsql-deadpool-postgres", version = "0.6.2" }
+parsql-scramdb = { path = "parsql-scramdb", version = "0.6.2" }
 
 [dependencies]
 parsql-core = { workspace = true }

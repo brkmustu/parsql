@@ -1,7 +1,7 @@
 // `'p` is required in `where T: SqlParams<dyn ToSql + Sync + 'p>` so borrowed `<'a>` entities compile.
 #![allow(clippy::needless_lifetimes)]
 
-use deadpool_postgres::{Client, Transaction};
+use deadpool_postgres::{Client, Pool, Transaction};
 use parsql_core::dialect::Postgres;
 use parsql_core::error::{ParsqlError, ParsqlResult};
 use parsql_core::traits::{
@@ -12,7 +12,7 @@ use tokio_postgres::{
     Row,
 };
 
-use crate::crud_ops::{impl_generic_client_crud_ops, map_pg_err};
+use crate::crud_ops::{impl_generic_client_crud_ops, map_pg_err, map_pool_err};
 use crate::traits::CrudOps;
 
 impl_generic_client_crud_ops!(Transaction<'_>);
@@ -20,6 +20,48 @@ impl_generic_client_crud_ops!(Transaction<'_>);
 /// Begins a new `deadpool-postgres` transaction.
 pub async fn begin(client: &mut Client) -> ParsqlResult<Transaction<'_>> {
     client.transaction().await.map_err(map_pg_err)
+}
+
+/// Executes an async closure inside an automatic `deadpool-postgres` transaction with a custom
+/// domain error type `E: From<ParsqlError>` (commit on `Ok`, rollback on `Err`).
+pub async fn with_transaction<T, E, F>(pool: &Pool, f: F) -> Result<T, E>
+where
+    E: From<ParsqlError>,
+    F: for<'tx, 'conn> FnOnce(
+        &'tx Transaction<'conn>,
+    )
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, E>> + Send + 'tx>>,
+{
+    with_transaction_with(pool, (), |tx, ()| f(tx)).await
+}
+
+/// Executes an async closure with borrowed caller context `ctx` inside an automatic
+/// `deadpool-postgres` transaction with a custom domain error type `E: From<ParsqlError>`
+/// (commit on `Ok`, rollback on `Err`).
+///
+/// Passing borrowed references as `ctx` (for example `(&state, &user_id, &payload)`) avoids
+/// cloning non-`'static` values into the `'tx`-bounded boxed future inside `Send` handlers.
+pub async fn with_transaction_with<Ctx, T, E, F>(pool: &Pool, ctx: Ctx, f: F) -> Result<T, E>
+where
+    E: From<ParsqlError>,
+    F: for<'tx, 'conn> FnOnce(
+        &'tx Transaction<'conn>,
+        &'tx Ctx,
+    )
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, E>> + Send + 'tx>>,
+{
+    let mut client = pool.get().await.map_err(map_pool_err)?;
+    let tx = client.transaction().await.map_err(map_pg_err)?;
+    match f(&tx, &ctx).await {
+        Ok(value) => {
+            tx.commit().await.map_err(map_pg_err)?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
 }
 
 /// Inserts a record within a transaction.

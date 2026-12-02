@@ -29,6 +29,7 @@ pub use crud_ops::{
 };
 pub use macros::*;
 pub use transactional_ops as transactional;
+pub use transactional_ops::with_transaction_err;
 
 /// Convenient SQLite prelude exporting core traits, macros, and row/param aliases.
 pub mod prelude {
@@ -47,6 +48,7 @@ pub mod prelude {
         ParsqlResult, SqlCommand, SqlInsert, SqlParams, SqlQuery, Sqlite, UpdateParams,
     };
     pub use crate::transactional;
+    pub use crate::transactional_ops::with_transaction_err;
     pub use crate::{Connection, SqliteRow, SqliteToSql, Transaction};
     pub use parsql_core;
     pub use parsql_core::prelude::*;

@@ -24,6 +24,7 @@ pub use crud_ops::{
 };
 pub use macros::*;
 pub use transaction_ops as transactional;
+pub use transaction_ops::{with_transaction, with_transaction_with};
 
 /// Convenient `deadpool-postgres` prelude exporting core traits, macros, and row/param aliases.
 pub mod prelude {
@@ -38,6 +39,7 @@ pub mod prelude {
         CrudOps, DbErrorKind, DynamicQuery, FromRow, ParamBatch, ParamRefs, Params, ParsqlError,
         ParsqlResult, Postgres, SqlCommand, SqlInsert, SqlParams, SqlQuery, UpdateParams,
     };
+    pub use crate::transaction_ops::{with_transaction, with_transaction_with};
     pub use crate::transactional;
     pub use crate::{NoTls, PgRow, PgToSql, Pool, PoolClient, PoolError, Transaction};
     pub use parsql_core;
@@ -172,5 +174,91 @@ mod tests {
         assert_crud_ops::<Pool>();
         assert_crud_ops::<PoolClient>();
         assert_crud_ops::<Transaction<'_>>();
+    }
+
+    #[test]
+    fn test_deadpool_with_transaction_and_borrowed_ctx_send() {
+        #[derive(Debug)]
+        #[allow(dead_code)]
+        enum DomainErr {
+            Db(ParsqlError),
+            Forbidden,
+        }
+
+        impl From<ParsqlError> for DomainErr {
+            fn from(err: ParsqlError) -> Self {
+                Self::Db(err)
+            }
+        }
+
+        struct AppState {
+            tenant: String,
+        }
+
+        struct UpdateReq {
+            email: String,
+        }
+
+        fn assert_send<F: std::future::Future + Send>(_: F) {}
+
+        async fn run_basic(pool: &Pool) -> std::result::Result<i64, DomainErr> {
+            with_transaction(pool, |tx| {
+                Box::pin(async move {
+                    let count: i64 = transactional::tx_fetch_scalar(
+                        tx,
+                        &sql_query!("SELECT COUNT(*) FROM users" => i64),
+                    )
+                    .await?;
+                    if count == 0 {
+                        return Err(DomainErr::Forbidden);
+                    }
+                    Ok(count)
+                })
+            })
+            .await
+        }
+
+        async fn run_borrowed(
+            pool: &Pool,
+            state: &AppState,
+            user_id: &str,
+            req: &UpdateReq,
+        ) -> std::result::Result<PoolUser, DomainErr> {
+            let local_tag = format!("tag-{user_id}");
+            with_transaction_with(
+                pool,
+                (state, local_tag.as_str(), req),
+                |tx, (state, tag, req)| {
+                    Box::pin(async move {
+                        let _ = (state.tenant.as_str(), *tag);
+                        let row: PoolUser = tx
+                            .fetch(&sql_query!(
+                                "SELECT id, email FROM users WHERE email = :email" => PoolUser,
+                                email = req.email.as_str()
+                            ))
+                            .await?;
+                        let _updated = transactional::tx_exec(
+                            tx,
+                            &sql_exec!(
+                                "UPDATE users SET email = :email WHERE id = :id",
+                                email = *tag,
+                                id = row.id
+                            ),
+                        )
+                        .await?;
+                        if state.tenant.is_empty() {
+                            return Err(DomainErr::Forbidden);
+                        }
+                        Ok(row)
+                    })
+                },
+            )
+            .await
+        }
+
+        let _check = |pool: &Pool, state: &AppState, user_id: &str, req: &UpdateReq| {
+            assert_send(run_basic(pool));
+            assert_send(run_borrowed(pool, state, user_id, req));
+        };
     }
 }

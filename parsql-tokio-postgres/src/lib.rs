@@ -25,6 +25,7 @@ pub use crud_ops::{
 };
 pub use macros::*;
 pub use transaction_ops as transactional;
+pub use transaction_ops::{with_transaction, with_transaction_with};
 
 /// Convenient asynchronous `tokio-postgres` prelude exporting core traits, macros, and row/param aliases.
 pub mod prelude {
@@ -40,6 +41,7 @@ pub mod prelude {
         CrudOps, DbErrorKind, DynamicQuery, FromRow, ParamBatch, ParamRefs, Params, ParsqlError,
         ParsqlResult, Postgres, SqlCommand, SqlInsert, SqlParams, SqlQuery, UpdateParams,
     };
+    pub use crate::transaction_ops::{with_transaction, with_transaction_with};
     pub use crate::transactional;
     pub use crate::{Client, NoTls, PgRow, PgToSql, Transaction};
     pub use parsql_core;
@@ -176,6 +178,92 @@ mod tests {
 
         let _check = |client: &Client, tx: &Transaction<'_>| {
             assert_send(one_step_ops(client, tx));
+        };
+    }
+
+    #[test]
+    fn test_tokio_postgres_with_transaction_and_borrowed_ctx_send() {
+        #[derive(Debug)]
+        #[allow(dead_code)]
+        enum DomainErr {
+            Db(ParsqlError),
+            Rejected,
+        }
+
+        impl From<ParsqlError> for DomainErr {
+            fn from(err: ParsqlError) -> Self {
+                Self::Db(err)
+            }
+        }
+
+        struct AppState {
+            org: String,
+        }
+
+        struct ReqPayload {
+            name: String,
+        }
+
+        fn assert_send<F: std::future::Future + Send>(_: F) {}
+
+        async fn run_basic(client: &mut Client) -> std::result::Result<i64, DomainErr> {
+            with_transaction(client, |tx| {
+                Box::pin(async move {
+                    let count: i64 = tx
+                        .fetch_scalar(&sql_query!("SELECT COUNT(*) FROM users" => i64))
+                        .await?;
+                    if count < 0 {
+                        return Err(DomainErr::Rejected);
+                    }
+                    Ok(count)
+                })
+            })
+            .await
+        }
+
+        async fn run_borrowed(
+            client: &mut Client,
+            state: &AppState,
+            user_id: &str,
+            payload: &ReqPayload,
+        ) -> std::result::Result<UserRow, DomainErr> {
+            let local_tag = format!("tag-{user_id}");
+            with_transaction_with(
+                client,
+                (state, local_tag.as_str(), payload),
+                |tx, (state, tag, payload)| {
+                    Box::pin(async move {
+                        let _ = (state.org.as_str(), *tag);
+                        let row: UserRow = transactional::tx_fetch(
+                            tx,
+                            &sql_query!(
+                                "SELECT id, name FROM users WHERE name = :name" => UserRow,
+                                name = payload.name.as_str()
+                            ),
+                        )
+                        .await?;
+                        let _ = transactional::tx_exec(
+                            tx,
+                            &sql_exec!(
+                                "UPDATE users SET name = :name WHERE id = :id",
+                                name = *tag,
+                                id = row.id
+                            ),
+                        )
+                        .await?;
+                        if state.org.is_empty() {
+                            return Err(DomainErr::Rejected);
+                        }
+                        Ok(row)
+                    })
+                },
+            )
+            .await
+        }
+
+        let _check = |client: &mut Client, state: &AppState, user_id: &str, payload: &ReqPayload| {
+            assert_send(run_basic(client));
+            assert_send(run_borrowed(client, state, user_id, payload));
         };
     }
 }

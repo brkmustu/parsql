@@ -22,6 +22,51 @@ pub async fn begin(client: &mut Client) -> ParsqlResult<Transaction<'_>> {
     client.transaction().await.map_err(map_pg_err)
 }
 
+/// Executes an async closure inside an automatic `tokio-postgres` transaction with a custom
+/// domain error type `E: From<ParsqlError>` (commit on `Ok`, rollback on `Err`).
+pub async fn with_transaction<T, E, F>(client: &mut Client, f: F) -> Result<T, E>
+where
+    E: From<ParsqlError>,
+    F: for<'tx, 'conn> FnOnce(
+        &'tx Transaction<'conn>,
+    )
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, E>> + Send + 'tx>>,
+{
+    with_transaction_with(client, (), |tx, ()| f(tx)).await
+}
+
+/// Executes an async closure with borrowed caller context `ctx` inside an automatic
+/// `tokio-postgres` transaction with a custom domain error type `E: From<ParsqlError>`
+/// (commit on `Ok`, rollback on `Err`).
+///
+/// Passing borrowed references as `ctx` (for example `(&state, &user_id, &payload)`) avoids
+/// cloning non-`'static` values into the `'tx`-bounded boxed future inside `Send` handlers.
+pub async fn with_transaction_with<Ctx, T, E, F>(
+    client: &mut Client,
+    ctx: Ctx,
+    f: F,
+) -> Result<T, E>
+where
+    E: From<ParsqlError>,
+    F: for<'tx, 'conn> FnOnce(
+        &'tx Transaction<'conn>,
+        &'tx Ctx,
+    )
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, E>> + Send + 'tx>>,
+{
+    let tx = client.transaction().await.map_err(map_pg_err)?;
+    match f(&tx, &ctx).await {
+        Ok(value) => {
+            tx.commit().await.map_err(map_pg_err)?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
+}
+
 /// Inserts a record within a transaction.
 pub async fn tx_insert<'p, T>(tx: &Transaction<'_>, entity: &'p T) -> ParsqlResult<u64>
 where

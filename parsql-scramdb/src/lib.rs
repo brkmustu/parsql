@@ -19,8 +19,8 @@ pub use parsql_tokio_postgres::{
     count, crud_ops, delete, exec, exists, fetch, fetch_all, fetch_exists, fetch_one_opt,
     fetch_optional, fetch_scalar, fetch_scalar_opt, fetch_scalars, filter, insert, insert_many,
     insert_many_returning, insert_returning, macros, select, select_all, traits, transactional,
-    update, update_optimistic, update_returning, update_returning_opt, Client, NoTls, PgRow,
-    PgToSql, Transaction,
+    update, update_optimistic, update_returning, update_returning_opt, with_transaction,
+    with_transaction_with, Client, NoTls, PgRow, PgToSql, Transaction,
 };
 pub use vector::{
     build_anode_index_sql, create_anode_index, format_vector_literal, vector_search,
@@ -29,8 +29,9 @@ pub use vector::{
 
 #[cfg(feature = "pool")]
 pub use parsql_deadpool_postgres::{
-    traits::CrudOps as PoolCrudOps, transactional as pool_transactional, Pool, PoolClient, PoolError,
-    Transaction as PoolTransaction,
+    traits::CrudOps as PoolCrudOps, transactional as pool_transactional,
+    with_transaction as pool_with_transaction, with_transaction_with as pool_with_transaction_with,
+    Pool, PoolClient, PoolError, Transaction as PoolTransaction,
 };
 
 /// Pooled (`deadpool-postgres`) ScramDB helpers with consistent [`PoolTransaction`] and [`PoolCrudOps`]
@@ -126,7 +127,8 @@ pub mod prelude {
     };
     #[cfg(feature = "pool")]
     pub use crate::{
-        pool_transactional, Pool, PoolClient, PoolCrudOps, PoolError, PoolTransaction,
+        pool_transactional, pool_with_transaction, pool_with_transaction_with, Pool, PoolClient,
+        PoolCrudOps, PoolError, PoolTransaction,
     };
     pub use parsql_core;
     pub use parsql_core::prelude::*;
@@ -141,6 +143,7 @@ pub mod prelude {
         CrudOps, DbErrorKind, DynamicQuery, FromRow, ParamBatch, ParamRefs, Params, ParsqlError,
         ParsqlResult, Postgres, SqlCommand, SqlInsert, SqlParams, SqlQuery, UpdateParams,
     };
+    pub use parsql_tokio_postgres::transaction_ops::{with_transaction, with_transaction_with};
     pub use parsql_tokio_postgres::transactional;
     pub use parsql_tokio_postgres::{Client, NoTls, PgRow, PgToSql, Transaction};
 }
@@ -514,5 +517,142 @@ mod zero_import_scramdb_hygiene {
         let _check = |client: &crate::Client| {
             assert_send(one_step(client));
         };
+    }
+
+    #[test]
+    fn test_scramdb_with_transaction_and_borrowed_ctx_send() {
+        #[derive(Debug)]
+        #[allow(dead_code)]
+        enum DomainErr {
+            Db(crate::traits::ParsqlError),
+            Denied,
+        }
+
+        impl From<crate::traits::ParsqlError> for DomainErr {
+            fn from(err: crate::traits::ParsqlError) -> Self {
+                Self::Db(err)
+            }
+        }
+
+        struct ScramState {
+            region: String,
+        }
+
+        struct ScramReq {
+            label: String,
+        }
+
+        fn assert_send<F: std::future::Future + Send>(_: F) {}
+
+        async fn run_client_tx(client: &mut crate::Client) -> std::result::Result<i64, DomainErr> {
+            crate::with_transaction(client, |tx| {
+                Box::pin(async move {
+                    let count: i64 = crate::transactional::tx_fetch_scalar(
+                        tx,
+                        &sql_query!("SELECT COUNT(*) FROM scram_entities" => i64),
+                    )
+                    .await?;
+                    Ok(count)
+                })
+            })
+            .await
+        }
+
+        async fn run_client_tx_with(
+            client: &mut crate::Client,
+            state: &ScramState,
+            user_id: &str,
+            req: &ScramReq,
+        ) -> std::result::Result<ScramEntity, DomainErr> {
+            crate::with_transaction_with(
+                client,
+                (state, user_id, req),
+                |tx, (state, user_id, req)| {
+                    Box::pin(async move {
+                        let _ = (state.region.as_str(), *user_id);
+                        let ent: ScramEntity = crate::transactional::tx_fetch(
+                            tx,
+                            &sql_query!(
+                                "SELECT :cols(ScramEntity) FROM scram_entities WHERE label = :label" => ScramEntity,
+                                label = req.label.as_str()
+                            ),
+                        )
+                        .await?;
+                        if state.region.is_empty() {
+                            return Err(DomainErr::Denied);
+                        }
+                        let _ = crate::transactional::tx_exec(
+                            tx,
+                            &sql_exec!(
+                                "UPDATE scram_entities SET label = :label WHERE id = :id",
+                                label = *user_id,
+                                id = ent.id
+                            ),
+                        )
+                        .await?;
+                        Ok(ent)
+                    })
+                },
+            )
+            .await
+        }
+
+        let _check_client =
+            |client: &mut crate::Client, state: &ScramState, user_id: &str, req: &ScramReq| {
+                assert_send(run_client_tx(client));
+                assert_send(run_client_tx_with(client, state, user_id, req));
+            };
+
+        #[cfg(feature = "pool")]
+        {
+            async fn run_pool_tx(pool: &crate::Pool) -> std::result::Result<i64, DomainErr> {
+                crate::pool::with_transaction(pool, |tx| {
+                    Box::pin(async move {
+                        let count: i64 = crate::pool_transactional::tx_fetch_scalar(
+                            tx,
+                            &sql_query!("SELECT COUNT(*) FROM scram_entities" => i64),
+                        )
+                        .await?;
+                        Ok(count)
+                    })
+                })
+                .await
+            }
+
+            async fn run_pool_tx_with(
+                pool: &crate::Pool,
+                state: &ScramState,
+                user_id: &str,
+                req: &ScramReq,
+            ) -> std::result::Result<ScramEntity, DomainErr> {
+                crate::pool_with_transaction_with(
+                    pool,
+                    (state, user_id, req),
+                    |tx, (state, user_id, req)| {
+                        Box::pin(async move {
+                            let ent: ScramEntity = crate::pool_transactional::tx_fetch(
+                                tx,
+                                &sql_query!(
+                                    "SELECT :cols(ScramEntity) FROM scram_entities WHERE label = :label" => ScramEntity,
+                                    label = req.label.as_str()
+                                ),
+                            )
+                            .await?;
+                            if state.region.is_empty() || user_id.is_empty() {
+                                return Err(DomainErr::Denied);
+                            }
+                            Ok(ent)
+                        })
+                    },
+                )
+                .await
+            }
+
+            let _check_pool =
+                |pool: &crate::Pool, state: &ScramState, user_id: &str, req: &ScramReq| {
+                    assert_send(run_pool_tx(pool));
+                    assert_send(run_pool_tx_with(pool, state, user_id, req));
+                };
+        }
     }
 }

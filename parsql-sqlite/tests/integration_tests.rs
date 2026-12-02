@@ -2685,3 +2685,241 @@ async fn test_async_fetch_scalars() {
         .unwrap();
     assert_eq!(emails, vec!["a@example.com", "b@example.com"]);
 }
+
+#[derive(Debug)]
+enum TxDomainErr {
+    Db(ParsqlError),
+    Rejected(&'static str),
+}
+
+impl From<ParsqlError> for TxDomainErr {
+    fn from(err: ParsqlError) -> Self {
+        Self::Db(err)
+    }
+}
+
+#[test]
+fn test_sqlite_with_transaction_err_commit_rollback_and_parsql_error() {
+    let mut conn = setup_db();
+
+    // 1. Commit persists writes on Ok
+    let committed_id: std::result::Result<i64, TxDomainErr> =
+        with_transaction_err(&mut conn, |tx| {
+            let new_id: i64 = transactional::tx_insert_returning(
+                tx,
+                &InsertUserReturning {
+                    name: "Tx Commit".into(),
+                    email: "tx.commit@example.com".into(),
+                    active: true,
+                    score: 55,
+                    deleted_at: None,
+                },
+            )?;
+            let updated = transactional::tx_exec(
+                tx,
+                &sql_exec!(
+                    "UPDATE users SET score = :score WHERE id = :id",
+                    score = 77i64,
+                    id = new_id
+                ),
+            )?;
+            assert_eq!(updated, 1);
+            Ok(new_id)
+        });
+    let committed_id = committed_id.unwrap();
+    let score: i64 = conn
+        .fetch_scalar(&sql_query!("SELECT score FROM users WHERE id = :id" => i64, id = committed_id))
+        .unwrap();
+    assert_eq!(score, 77);
+
+    // 2. Domain Err rolls back writes performed inside the transaction
+    let domain_res: std::result::Result<(), TxDomainErr> =
+        transactional::with_transaction_err(&mut conn, |tx| {
+            let _ = transactional::tx_insert(
+                tx,
+                &InsertUser {
+                    name: "Tx Rollback".into(),
+                    email: "tx.rollback@example.com".into(),
+                    active: true,
+                    score: 10,
+                    deleted_at: None,
+                },
+            )?;
+            Err(TxDomainErr::Rejected("business rule failed"))
+        });
+    assert!(matches!(
+        domain_res,
+        Err(TxDomainErr::Rejected("business rule failed"))
+    ));
+    let exists_rolled_back = conn
+        .fetch_exists(&sql_query!(
+            "SELECT 1 FROM users WHERE email = :email" => i64,
+            email = "tx.rollback@example.com"
+        ))
+        .unwrap();
+    assert!(!exists_rolled_back);
+
+    // 3. ParsqlError propagates via From<ParsqlError> and rolls back prior writes
+    let db_err_res: std::result::Result<(), TxDomainErr> =
+        with_transaction_err(&mut conn, |tx| {
+            let _ = transactional::tx_insert(
+                tx,
+                &InsertUser {
+                    name: "Before Conflict".into(),
+                    email: "tx.before.conflict@example.com".into(),
+                    active: true,
+                    score: 15,
+                    deleted_at: None,
+                },
+            )?;
+            // Duplicate email triggers UNIQUE constraint violation -> ParsqlError::Constraint
+            let _ = transactional::tx_insert(
+                tx,
+                &InsertUser {
+                    name: "Duplicate".into(),
+                    email: "tx.commit@example.com".into(),
+                    active: true,
+                    score: 20,
+                    deleted_at: None,
+                },
+            )?;
+            Ok(())
+        });
+    assert!(matches!(
+        db_err_res,
+        Err(TxDomainErr::Db(ref e)) if e.is_unique_violation()
+    ));
+    let exists_before_conflict = conn
+        .fetch_exists(&sql_query!(
+            "SELECT 1 FROM users WHERE email = :email" => i64,
+            email = "tx.before.conflict@example.com"
+        ))
+        .unwrap();
+    assert!(!exists_before_conflict);
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn test_async_sqlite_with_transaction_err_commit_rollback_and_parsql_error() {
+    fn assert_send<F: std::future::Future + Send>(_: F) {}
+
+    let pool = AsyncSqlitePool::open_in_memory().await.unwrap();
+    pool.batch_execute(
+        "CREATE TABLE users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE,
+            active BOOLEAN NOT NULL DEFAULT 1,
+            score INTEGER NOT NULL DEFAULT 0,
+            deleted_at TEXT NULL
+        );",
+    )
+    .await
+    .unwrap();
+
+    // 1. Commit persists writes on Ok
+    let fut = pool.with_transaction_err::<i64, TxDomainErr, _>(|tx| {
+        let new_id: i64 = transactional::tx_insert_returning(
+            tx,
+            &InsertUserReturning {
+                name: "Async Commit".into(),
+                email: "async.commit@example.com".into(),
+                active: true,
+                score: 88,
+                deleted_at: None,
+            },
+        )?;
+        Ok(new_id)
+    });
+    assert_send(fut);
+
+    let committed_id: i64 = pool
+        .with_transaction_err::<i64, TxDomainErr, _>(|tx| {
+            let new_id: i64 = transactional::tx_insert_returning(
+                tx,
+                &InsertUserReturning {
+                    name: "Async Commit".into(),
+                    email: "async.commit@example.com".into(),
+                    active: true,
+                    score: 88,
+                    deleted_at: None,
+                },
+            )?;
+            Ok(new_id)
+        })
+        .await
+        .unwrap();
+    let score = pool
+        .fetch_scalar(sql_query!("SELECT score FROM users WHERE id = :id" => i64, id = committed_id))
+        .await
+        .unwrap();
+    assert_eq!(score, 88);
+
+    // 2. Domain Err rolls back writes
+    let domain_res: std::result::Result<(), TxDomainErr> = pool
+        .with_transaction_err(|tx| {
+            let _ = transactional::tx_insert(
+                tx,
+                &InsertUser {
+                    name: "Async Rollback".into(),
+                    email: "async.rollback@example.com".into(),
+                    active: true,
+                    score: 12,
+                    deleted_at: None,
+                },
+            )?;
+            Err(TxDomainErr::Rejected("async rule failed"))
+        })
+        .await;
+    assert!(matches!(
+        domain_res,
+        Err(TxDomainErr::Rejected("async rule failed"))
+    ));
+    let exists_rolled_back = pool
+        .fetch_exists(sql_query!(
+            "SELECT 1 FROM users WHERE email = :email" => i64,
+            email = "async.rollback@example.com"
+        ))
+        .await
+        .unwrap();
+    assert!(!exists_rolled_back);
+
+    // 3. ParsqlError propagates via From<ParsqlError> and rolls back prior writes
+    let db_err_res: std::result::Result<(), TxDomainErr> = pool
+        .with_transaction_err(|tx| {
+            let _ = transactional::tx_insert(
+                tx,
+                &InsertUser {
+                    name: "Async Before Conflict".into(),
+                    email: "async.before.conflict@example.com".into(),
+                    active: true,
+                    score: 33,
+                    deleted_at: None,
+                },
+            )?;
+            let _ = transactional::tx_insert(
+                tx,
+                &InsertUser {
+                    name: "Async Dup".into(),
+                    email: "async.commit@example.com".into(),
+                    active: true,
+                    score: 44,
+                    deleted_at: None,
+                },
+            )?;
+            Ok(())
+        })
+        .await;
+    assert!(matches!(
+        db_err_res,
+        Err(TxDomainErr::Db(ref e)) if e.is_unique_violation()
+    ));
+    let exists_before_conflict = pool
+        .fetch_exists(sql_query!(
+            "SELECT 1 FROM users WHERE email = :email" => i64,
+            email = "async.before.conflict@example.com"
+        ))
+        .await
+        .unwrap();
+    assert!(!exists_before_conflict);
+}

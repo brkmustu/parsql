@@ -193,6 +193,26 @@ pub fn begin(conn: &mut Connection) -> ParsqlResult<Transaction<'_>> {
     conn.transaction().map_err(map_sqlite_err)
 }
 
+/// Executes a synchronous closure inside an automatic SQLite transaction with a custom
+/// domain error type `E: From<ParsqlError>` (commit on `Ok`, rollback on `Err`).
+pub fn with_transaction_err<T, E, F>(conn: &mut Connection, f: F) -> Result<T, E>
+where
+    E: From<ParsqlError>,
+    F: FnOnce(&Transaction<'_>) -> Result<T, E>,
+{
+    let tx = conn.transaction().map_err(map_sqlite_err)?;
+    match f(&tx) {
+        Ok(value) => {
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = tx.rollback();
+            Err(err)
+        }
+    }
+}
+
 /// Inserts a record within a transaction.
 pub fn tx_insert<'p, T>(tx: &Transaction<'_>, entity: &'p T) -> ParsqlResult<u64>
 where

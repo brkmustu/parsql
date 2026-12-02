@@ -1013,4 +1013,319 @@ mod tests {
             .prepare("SELECT missing_col FROM orders WHERE user_id = ?1")
             .is_err());
     }
+
+    fn pg_broadcasts_snapshot() -> SnapshotSchema {
+        serde_json::from_str(
+            r#"{
+              "schema_version": 1,
+              "dialect": "postgresql",
+              "tables": [
+                {
+                  "schema": "public",
+                  "name": "broadcasts",
+                  "columns": [
+                    { "name": "id", "data_type": "uuid", "nullable": false, "is_primary_key": true },
+                    { "name": "tenant_id", "data_type": "uuid", "nullable": false, "is_primary_key": false },
+                    { "name": "peak_viewers", "data_type": "integer", "nullable": false, "is_primary_key": false },
+                    { "name": "title", "data_type": "text", "nullable": false, "is_primary_key": false }
+                  ]
+                },
+                {
+                  "schema": "public",
+                  "name": "other_table",
+                  "columns": [
+                    { "name": "id", "data_type": "uuid", "nullable": false, "is_primary_key": true },
+                    { "name": "peak", "data_type": "integer", "nullable": false, "is_primary_key": false }
+                  ]
+                }
+              ]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_snapshot_update_from_and_unnest_alias_columns() {
+        let schema = pg_broadcasts_snapshot();
+
+        // Valid UPDATE ... FROM UNNEST($1::uuid[], $2::int[]) AS v(id, peak) WHERE b.id = v.id
+        assert!(check_inline_sql_against_snapshot(
+            &schema,
+            "UPDATE broadcasts b SET peak_viewers = GREATEST(b.peak_viewers, v.peak) FROM UNNEST($1::uuid[], $2::int[]) AS v(id, peak) WHERE b.id = v.id",
+            None,
+            Span::call_site(),
+        )
+        .is_ok());
+
+        // Named placeholder pipeline (:ids::uuid[], :peaks::int[]) via tokenize_clause + schema_check
+        let fields = vec!["ids".to_string(), "peaks".to_string()];
+        let mut reg = crate::tokenizer::ParamRegistry::new(1);
+        let tok = crate::tokenizer::tokenize_clause(
+            "UPDATE broadcasts b SET peak_viewers = GREATEST(b.peak_viewers, v.peak) FROM UNNEST(:ids::uuid[], :peaks::int[]) AS v(id, peak) WHERE b.id = v.id",
+            &fields,
+            &mut reg,
+            Span::call_site(),
+        )
+        .unwrap();
+        assert!(check_inline_sql_against_snapshot(
+            &schema,
+            &tok.postgres,
+            None,
+            Span::call_site(),
+        )
+        .is_ok());
+
+        // Also valid if direct :ids::uuid[] is passed + ANY(:ids::uuid[]) + RETURNING b.id, v.peak
+        assert!(check_inline_sql_against_snapshot(
+            &schema,
+            "UPDATE broadcasts b SET peak_viewers = GREATEST(b.peak_viewers, v.peak) FROM UNNEST(:ids::uuid[], :peaks::int[]) AS v(id, peak) WHERE b.id = v.id AND b.id = ANY(:ids::uuid[]) RETURNING b.id, v.peak",
+            None,
+            Span::call_site(),
+        )
+        .is_ok());
+
+        // Invalid target column in WHERE fails
+        let err = check_inline_sql_against_snapshot(
+            &schema,
+            "UPDATE broadcasts b SET peak_viewers = GREATEST(b.peak_viewers, v.peak) FROM UNNEST($1::uuid[], $2::int[]) AS v(id, peak) WHERE b.nope = v.id",
+            None,
+            Span::call_site(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("b.nope"), "got: {err}");
+
+        // Invalid virtual UNNEST alias column in WHERE fails
+        let err = check_inline_sql_against_snapshot(
+            &schema,
+            "UPDATE broadcasts b SET peak_viewers = GREATEST(b.peak_viewers, v.peak) FROM UNNEST($1::uuid[], $2::int[]) AS v(id, peak) WHERE b.id = v.nope",
+            None,
+            Span::call_site(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("v.nope"), "got: {err}");
+
+        // Invalid target or virtual column in SET RHS fails
+        let err = check_inline_sql_against_snapshot(
+            &schema,
+            "UPDATE broadcasts b SET peak_viewers = GREATEST(b.bad_col, v.peak) FROM UNNEST($1::uuid[], $2::int[]) AS v(id, peak) WHERE b.id = v.id",
+            None,
+            Span::call_site(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("b.bad_col"), "got: {err}");
+
+        let err = check_inline_sql_against_snapshot(
+            &schema,
+            "UPDATE broadcasts b SET peak_viewers = GREATEST(b.peak_viewers, v.bad_peak) FROM UNNEST($1::uuid[], $2::int[]) AS v(id, peak) WHERE b.id = v.id",
+            None,
+            Span::call_site(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("v.bad_peak"), "got: {err}");
+
+        // Invalid virtual column in RETURNING fails
+        let err = check_inline_sql_against_snapshot(
+            &schema,
+            "UPDATE broadcasts b SET peak_viewers = v.peak FROM UNNEST($1::uuid[], $2::int[]) AS v(id, peak) WHERE b.id = v.id RETURNING v.nope",
+            None,
+            Span::call_site(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("v.nope"), "got: {err}");
+
+        // Invalid real table in UPDATE ... FROM bad_table t fails
+        let err = check_inline_sql_against_snapshot(
+            &schema,
+            "UPDATE broadcasts b SET peak_viewers = t.peak FROM bad_table t WHERE b.id = t.id",
+            None,
+            Span::call_site(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("bad_table"), "got: {err}");
+
+        // Valid UPDATE ... FROM real_table passes and checks columns
+        assert!(check_inline_sql_against_snapshot(
+            &schema,
+            "UPDATE broadcasts b SET peak_viewers = GREATEST(b.peak_viewers, o.peak) FROM other_table o WHERE b.id = o.id",
+            None,
+            Span::call_site(),
+        )
+        .is_ok());
+        assert!(check_inline_sql_against_snapshot(
+            &schema,
+            "UPDATE broadcasts b SET peak_viewers = o.missing FROM other_table o WHERE b.id = o.id",
+            None,
+            Span::call_site(),
+        )
+        .is_err());
+
+        // Valid SELECT ... FROM UNNEST(...) AS v(id, label) WHERE v.label = $3
+        assert!(check_inline_sql_against_snapshot(
+            &schema,
+            "SELECT v.id, v.label FROM UNNEST($1::int[], $2::text[]) AS v(id, label) WHERE v.label = $3",
+            None,
+            Span::call_site(),
+        )
+        .is_ok());
+        assert!(check_inline_sql_against_snapshot(
+            &schema,
+            "SELECT v.id, v.nope FROM UNNEST($1::int[], $2::text[]) AS v(id, label) WHERE v.label = $3",
+            None,
+            Span::call_site(),
+        )
+        .is_err());
+        assert!(check_inline_sql_against_snapshot(
+            &schema,
+            "SELECT v.id, v.label FROM UNNEST($1::int[], $2::text[]) AS v(id, label) WHERE v.nope = $3",
+            None,
+            Span::call_site(),
+        )
+        .is_err());
+
+        // Subquery with column-alias list + WITH ORDINALITY
+        assert!(check_inline_sql_against_snapshot(
+            &schema,
+            "SELECT v.id, v.label FROM (SELECT id, title FROM broadcasts) AS v(id, label) WHERE v.label = $1",
+            None,
+            Span::call_site(),
+        )
+        .is_ok());
+        assert!(check_inline_sql_against_snapshot(
+            &schema,
+            "SELECT v.item, v.idx FROM UNNEST($1::text[]) WITH ORDINALITY AS v(item, idx) WHERE v.idx > $2",
+            None,
+            Span::call_site(),
+        )
+        .is_ok());
+
+        // UPDATE ... FROM with JOIN + ON, CASE WHEN, EXISTS subquery, and unaliased target table
+        assert!(check_inline_sql_against_snapshot(
+            &schema,
+            "UPDATE broadcasts b SET peak_viewers = CASE WHEN v.peak > b.peak_viewers THEN v.peak ELSE b.peak_viewers END, title = CASE WHEN EXISTS(SELECT 1 FROM other_table o WHERE o.id = b.id) THEN $3 ELSE b.title END FROM other_table o JOIN UNNEST($1::uuid[], $2::int[]) AS v(id, peak) ON v.id = o.id WHERE b.id = o.id",
+            None,
+            Span::call_site(),
+        )
+        .is_ok());
+        assert!(check_inline_sql_against_snapshot(
+            &schema,
+            "UPDATE broadcasts SET peak_viewers = GREATEST(broadcasts.peak_viewers, v.peak) FROM UNNEST($1::uuid[], $2::int[]) AS v(id, peak) WHERE broadcasts.id = v.id",
+            None,
+            Span::call_site(),
+        )
+        .is_ok());
+        assert!(check_inline_sql_against_snapshot(
+            &schema,
+            "UPDATE broadcasts b SET peak_viewers = v.peak FROM other_table o JOIN UNNEST($1::uuid[], $2::int[]) AS v(id, peak) ON v.nope = o.id WHERE b.id = o.id",
+            None,
+            Span::call_site(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_snapshot_update_from_unnest_scope_policy_compatibility() {
+        use quote::quote;
+
+        use crate::inline_sql::{expand_inline_sql, InlineExecParser};
+        use crate::scope_policy::with_test_scope_policy;
+
+        let schema = pg_broadcasts_snapshot();
+        let policy_toml = "[scope.tables]\nbroadcasts = \"tenant_id\"\n";
+
+        with_test_scope_policy(policy_toml, || {
+            // 1. Plain UPDATE without scope column is rejected by [scope.tables]
+            let plain_bad: InlineExecParser = syn::parse2(quote!(
+                "UPDATE broadcasts SET peak_viewers = :peak WHERE id = :id",
+                peak = 10i32,
+                id = 1i64
+            ))
+            .unwrap();
+            let err = expand_inline_sql(plain_bad.0, false, false).unwrap_err();
+            assert!(
+                err.to_string().contains("requires scope column 'tenant_id'"),
+                "got: {err}"
+            );
+
+            // 2. UPDATE ... FROM UNNEST(...) without scope column is rejected by [scope.tables]
+            let unnest_missing_scope: InlineExecParser = syn::parse2(quote!(
+                "UPDATE broadcasts b SET peak_viewers = GREATEST(b.peak_viewers, v.peak) FROM UNNEST(:ids::uuid[], :peaks::int[]) AS v(id, peak) WHERE b.id = v.id",
+                ids = ids,
+                peaks = peaks
+            ))
+            .unwrap();
+            let err = expand_inline_sql(unnest_missing_scope.0, false, false).unwrap_err();
+            assert!(
+                err.to_string().contains("requires scope column 'tenant_id'"),
+                "got: {err}"
+            );
+
+            // 3. Attempting to reference scope column only on virtual UNNEST alias fails policy & snapshot
+            let unnest_spoofed_alias: InlineExecParser = syn::parse2(quote!(
+                "UPDATE broadcasts b SET peak_viewers = GREATEST(b.peak_viewers, v.peak) FROM UNNEST(:ids::uuid[], :peaks::int[]) AS v(id, peak) WHERE b.id = v.id AND v.tenant_id = :scope_val",
+                ids = ids,
+                peaks = peaks,
+                scope_val = scope_val
+            ))
+            .unwrap();
+            assert!(expand_inline_sql(unnest_spoofed_alias.0, false, false).is_err());
+            assert!(check_inline_sql_against_snapshot(
+                &schema,
+                "UPDATE broadcasts b SET peak_viewers = GREATEST(b.peak_viewers, v.peak) FROM UNNEST($1::uuid[], $2::int[]) AS v(id, peak) WHERE b.id = v.id AND v.tenant_id = $3",
+                None,
+                Span::call_site(),
+            )
+            .is_err());
+
+            // 4. `unscoped` opts out of policy while still passing schema-check snapshot validation
+            let unnest_unscoped_sql = "UPDATE broadcasts b SET peak_viewers = GREATEST(b.peak_viewers, v.peak) FROM UNNEST(:ids::uuid[], :peaks::int[]) AS v(id, peak) WHERE b.id = v.id";
+            let unnest_unscoped: InlineExecParser = syn::parse2(quote!(
+                unscoped #unnest_unscoped_sql,
+                ids = ids,
+                peaks = peaks
+            ))
+            .unwrap();
+            assert!(expand_inline_sql(unnest_unscoped.0, false, false).is_ok());
+
+            // 5. `UPDATE ... FROM UNNEST(...) ... WHERE target.scope_col = :scope_val` passes both policy & snapshot
+            let scoped_sql = "UPDATE broadcasts b SET peak_viewers = GREATEST(b.peak_viewers, v.peak) FROM UNNEST(:ids::uuid[], :peaks::int[]) AS v(id, peak) WHERE b.id = v.id AND b.tenant_id = :scope_val";
+            let unnest_policy_ok: InlineExecParser = syn::parse2(quote!(
+                #scoped_sql,
+                ids = ids,
+                peaks = peaks,
+                scope_val = scope_val
+            ))
+            .unwrap();
+            assert!(expand_inline_sql(unnest_policy_ok.0, false, false).is_ok());
+
+            let unnest_explicit_scoped: InlineExecParser = syn::parse2(quote!(
+                scoped("tenant_id") #scoped_sql,
+                ids = ids,
+                peaks = peaks,
+                scope_val = scope_val
+            ))
+            .unwrap();
+            assert!(expand_inline_sql(unnest_explicit_scoped.0, false, false).is_ok());
+
+            assert!(check_inline_sql_against_snapshot(
+                &schema,
+                "UPDATE broadcasts b SET peak_viewers = GREATEST(b.peak_viewers, v.peak) FROM UNNEST($1::uuid[], $2::int[]) AS v(id, peak) WHERE b.id = v.id AND b.tenant_id = $3",
+                None,
+                Span::call_site(),
+            )
+            .is_ok());
+        });
+
+        // 6. Explicit `scoped("tenant_id")` rejects UPDATE ... FROM UNNEST(...) missing tenant_id even without policy
+        let explicit_missing: InlineExecParser = syn::parse2(quote!(
+            scoped("tenant_id") "UPDATE broadcasts b SET peak_viewers = v.peak FROM UNNEST(:ids::uuid[], :peaks::int[]) AS v(id, peak) WHERE b.id = v.id",
+            ids = ids,
+            peaks = peaks
+        ))
+        .unwrap();
+        let err = expand_inline_sql(explicit_missing.0, false, false).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Scoped column 'tenant_id' must be referenced in WHERE clause"
+        );
+    }
 }

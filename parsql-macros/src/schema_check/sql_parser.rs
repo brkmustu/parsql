@@ -8,6 +8,44 @@ use super::snapshot::{
 use super::type_check::check_single_column_scalar_type;
 use crate::ident::{extract_bare_table_name, validate_simple_ident};
 
+fn skip_cast_or_named_param(bytes: &[u8], i: &mut usize) {
+    let len = bytes.len();
+    if *i + 1 < len && bytes[*i + 1] == b':' {
+        *i += 2;
+        while *i < len && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+        while *i < len {
+            if bytes[*i] == b'"' {
+                *i += 1;
+                while *i < len {
+                    if bytes[*i] == b'"' {
+                        *i += 1;
+                        if *i < len && bytes[*i] == b'"' {
+                            *i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        *i += 1;
+                    }
+                }
+            } else if bytes[*i].is_ascii_alphanumeric()
+                || matches!(bytes[*i], b'_' | b'.' | b'[' | b']')
+            {
+                *i += 1;
+            } else {
+                break;
+            }
+        }
+    } else {
+        *i += 1;
+        while *i < len && (bytes[*i].is_ascii_alphanumeric() || bytes[*i] == b'_') {
+            *i += 1;
+        }
+    }
+}
+
 pub(super) fn extract_clause_lhs_columns(clause: &str) -> Vec<String> {
     let mut cols = Vec::new();
     let bytes = clause.as_bytes();
@@ -32,10 +70,7 @@ pub(super) fn extract_clause_lhs_columns(clause: &str) -> Vec<String> {
             continue;
         }
         if bytes[i] == b':' {
-            i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
+            skip_cast_or_named_param(bytes, &mut i);
             continue;
         }
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'"' {
@@ -434,6 +469,7 @@ struct TableBinding<'a> {
     table: Option<&'a SnapshotTable>,
     qualifier: String,
     schema_qualifier: Option<String>,
+    virtual_columns: Option<Vec<String>>,
 }
 
 struct ParsedFromClause<'a> {
@@ -591,33 +627,46 @@ fn resolve_column_ref<'a>(
                 return Ok(None);
             }
             let mut matches: Vec<(&'a SnapshotTable, &'a SnapshotColumn)> = Vec::new();
+            let mut virtual_matches = 0usize;
             for b in bindings {
                 if let Some(tbl) = b.table
                     && let Some(c) = tbl.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col))
                 {
                     matches.push((tbl, c));
+                } else if let Some(vcols) = &b.virtual_columns
+                    && vcols.iter().any(|vc| vc.eq_ignore_ascii_case(col))
+                {
+                    virtual_matches += 1;
                 }
             }
-            if matches.len() == 1 {
+            let total_matches = matches.len() + virtual_matches;
+            if matches.len() == 1 && virtual_matches == 0 {
                 return Ok(Some(matches[0]));
             }
-            if matches.len() > 1 || has_opaque || bindings.is_empty() {
+            if total_matches >= 1 || has_opaque || bindings.is_empty() {
                 return Ok(None);
             }
-            if bindings.len() == 1
-                && let Some(tbl) = bindings[0].table
-            {
+            if bindings.len() == 1 {
+                if let Some(tbl) = bindings[0].table {
+                    return Err(syn::Error::new(
+                        span,
+                        format!(
+                            "schema-check: column '{col_ref}' does not exist on table '{}'",
+                            tbl.name
+                        ),
+                    ));
+                }
                 return Err(syn::Error::new(
                     span,
                     format!(
-                        "schema-check: column '{col_ref}' does not exist on table '{}'",
-                        tbl.name
+                        "schema-check: column '{col_ref}' does not exist on alias '{}'",
+                        bindings[0].qualifier
                     ),
                 ));
             }
             let table_names: Vec<&str> = bindings
                 .iter()
-                .filter_map(|b| b.table.map(|t| t.name.as_str()))
+                .map(|b| b.table.map_or(b.qualifier.as_str(), |t| t.name.as_str()))
                 .collect();
             Err(syn::Error::new(
                 span,
@@ -639,11 +688,13 @@ fn resolve_column_ref<'a>(
                 ));
             }
             for b in &matching {
-                if b.table.is_none() {
+                if b.table.is_none() && b.virtual_columns.is_none() {
                     return Ok(None);
                 }
             }
-            if is_sqlite_implicit_rowid(&schema.dialect, col) {
+            if matching.iter().any(|b| b.table.is_some())
+                && is_sqlite_implicit_rowid(&schema.dialect, col)
+            {
                 return Ok(None);
             }
             for b in &matching {
@@ -653,12 +704,29 @@ fn resolve_column_ref<'a>(
                 {
                     return Ok(Some((tbl, found)));
                 }
+                if let Some(vcols) = &b.virtual_columns
+                    && vcols.iter().any(|vc| vc.eq_ignore_ascii_case(col))
+                {
+                    return Ok(None);
+                }
             }
-            let tbl_name = matching[0].table.map_or("", |t| t.name.as_str());
-            Err(syn::Error::new(
-                span,
-                format!("schema-check: column '{col_ref}' does not exist on table '{tbl_name}'"),
-            ))
+            if let Some(tbl) = matching[0].table {
+                Err(syn::Error::new(
+                    span,
+                    format!(
+                        "schema-check: column '{col_ref}' does not exist on table '{}'",
+                        tbl.name
+                    ),
+                ))
+            } else {
+                Err(syn::Error::new(
+                    span,
+                    format!(
+                        "schema-check: column '{col_ref}' does not exist on alias '{}'",
+                        matching[0].qualifier
+                    ),
+                ))
+            }
         }
         [sch, tbl_name, col] => {
             let target = format!("{sch}.{tbl_name}");
@@ -694,6 +762,7 @@ fn single_table_binding<'a>(
             table: Some(table),
             qualifier: a,
             schema_qualifier: None,
+            virtual_columns: None,
         }
     } else {
         let schema_qualifier = if table.schema.is_empty() {
@@ -705,6 +774,7 @@ fn single_table_binding<'a>(
             table: Some(table),
             qualifier: table.name.clone(),
             schema_qualifier,
+            virtual_columns: None,
         }
     }
 }
@@ -840,6 +910,7 @@ fn validate_projection_list(
 fn validate_returning_clause(
     schema: &SnapshotSchema,
     bindings: &[TableBinding<'_>],
+    has_opaque: bool,
     normalized: &str,
     upper: &str,
     result_ty: Option<&Type>,
@@ -850,7 +921,7 @@ fn validate_returning_clause(
         let _ = validate_projection_list(
             schema,
             bindings,
-            false,
+            has_opaque,
             tail,
             result_ty,
             true,
@@ -986,40 +1057,7 @@ fn extract_clause_qualified_columns(clause: &str) -> Vec<String> {
             continue;
         }
         if bytes[i] == b':' {
-            if i + 1 < len && bytes[i + 1] == b':' {
-                i += 2;
-                while i < len && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                while i < len {
-                    if bytes[i] == b'"' {
-                        i += 1;
-                        while i < len {
-                            if bytes[i] == b'"' {
-                                i += 1;
-                                if i < len && bytes[i] == b'"' {
-                                    i += 1;
-                                } else {
-                                    break;
-                                }
-                            } else {
-                                i += 1;
-                            }
-                        }
-                    } else if bytes[i].is_ascii_alphanumeric()
-                        || matches!(bytes[i], b'_' | b'.' | b'[' | b']')
-                    {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-            } else {
-                i += 1;
-                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-            }
+            skip_cast_or_named_param(bytes, &mut i);
             continue;
         }
         let prev_ok = i == 0
@@ -1305,6 +1343,67 @@ fn parse_optional_alias(tokens: &[FromToken<'_>], pos: &mut usize) -> Option<Str
     }
 }
 
+fn parse_optional_column_aliases(
+    tokens: &[FromToken<'_>],
+    pos: &mut usize,
+) -> Option<Vec<String>> {
+    let Some(FromTokenKind::Paren(inner)) = tokens.get(*pos).map(|t| &t.kind) else {
+        return None;
+    };
+    let trimmed = inner
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))?
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut cols = Vec::new();
+    for raw in split_top_level_commas(trimmed) {
+        let col = clean_ident_segment(raw);
+        if validate_simple_ident(&col).is_err() {
+            return None;
+        }
+        cols.push(col);
+    }
+    *pos += 1;
+    Some(cols)
+}
+
+fn skip_optional_with_ordinality(tokens: &[FromToken<'_>], pos: &mut usize) {
+    if matches!(
+        tokens.get(*pos).map(|t| &t.kind),
+        Some(FromTokenKind::Word(w)) if w.eq_ignore_ascii_case("WITH")
+    ) && matches!(
+        tokens.get(*pos + 1).map(|t| &t.kind),
+        Some(FromTokenKind::Word(w)) if w.eq_ignore_ascii_case("ORDINALITY")
+    ) {
+        *pos += 2;
+    }
+}
+
+fn push_virtual_binding(
+    tokens: &[FromToken<'_>],
+    pos: &mut usize,
+    bindings: &mut Vec<TableBinding<'_>>,
+    has_opaque: &mut bool,
+) {
+    skip_optional_with_ordinality(tokens, pos);
+    if let Some(alias) = parse_optional_alias(tokens, pos) {
+        let virtual_columns = parse_optional_column_aliases(tokens, pos);
+        if virtual_columns.is_none() {
+            *has_opaque = true;
+        }
+        bindings.push(TableBinding {
+            table: None,
+            qualifier: alias,
+            schema_qualifier: None,
+            virtual_columns,
+        });
+    } else {
+        *has_opaque = true;
+    }
+}
+
 fn parse_from_bindings<'a>(
     schema: &'a SnapshotSchema,
     from_clause: &'a str,
@@ -1332,14 +1431,7 @@ fn parse_from_bindings<'a>(
         match tokens[pos].kind {
             FromTokenKind::Paren(_) => {
                 pos += 1;
-                has_opaque = true;
-                if let Some(alias) = parse_optional_alias(&tokens, &mut pos) {
-                    bindings.push(TableBinding {
-                        table: None,
-                        qualifier: alias,
-                        schema_qualifier: None,
-                    });
-                }
+                push_virtual_binding(&tokens, &mut pos, &mut bindings, &mut has_opaque);
             }
             FromTokenKind::Word(table_raw) => {
                 pos += 1;
@@ -1348,14 +1440,7 @@ fn parse_from_bindings<'a>(
                     Some(FromTokenKind::Paren(_))
                 ) {
                     pos += 1;
-                    has_opaque = true;
-                    if let Some(alias) = parse_optional_alias(&tokens, &mut pos) {
-                        bindings.push(TableBinding {
-                            table: None,
-                            qualifier: alias,
-                            schema_qualifier: None,
-                        });
-                    }
+                    push_virtual_binding(&tokens, &mut pos, &mut bindings, &mut has_opaque);
                 } else {
                     let table = find_table(schema, table_raw, span)?;
                     let alias = parse_optional_alias(&tokens, &mut pos);
@@ -1364,6 +1449,7 @@ fn parse_from_bindings<'a>(
                             table: Some(table),
                             qualifier: alias_name,
                             schema_qualifier: None,
+                            virtual_columns: None,
                         });
                     } else if let Some((opt_sch, bare_tbl)) = extract_bare_table_name(table_raw) {
                         let schema_qualifier = opt_sch.map(|s| format!("{s}.{bare_tbl}"));
@@ -1371,12 +1457,14 @@ fn parse_from_bindings<'a>(
                             table: Some(table),
                             qualifier: bare_tbl,
                             schema_qualifier,
+                            virtual_columns: None,
                         });
                     } else {
                         bindings.push(TableBinding {
                             table: Some(table),
                             qualifier: table.name.clone(),
                             schema_qualifier: None,
+                            virtual_columns: None,
                         });
                     }
                 }
@@ -1472,6 +1560,122 @@ fn extract_single_table_alias(after_table: &str, stop_keywords: &[&str]) -> Opti
     }
 }
 
+fn validate_from_join_clauses(
+    schema: &SnapshotSchema,
+    bindings: &[TableBinding<'_>],
+    on_clauses: &[&str],
+    using_clauses: &[&str],
+    has_opaque: bool,
+    span: Span,
+) -> syn::Result<()> {
+    for on_clause in on_clauses {
+        validate_clause_columns(schema, bindings, has_opaque, on_clause, true, span)?;
+    }
+    for using_clause in using_clauses {
+        for raw_col in split_top_level_commas(using_clause) {
+            let col = clean_ident_segment(raw_col);
+            if validate_simple_ident(&col).is_ok() {
+                let _ = resolve_column_ref(schema, bindings, has_opaque, &col, span)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn split_top_level_eq(item: &str) -> Option<(&str, &str)> {
+    let bytes = item.as_bytes();
+    let len = bytes.len();
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < len && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if i + 1 < len && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 => {
+                return Some((&item[..i], &item[i + 1..]));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn validate_update_set_clause(
+    schema: &SnapshotSchema,
+    target_table: &SnapshotTable,
+    bindings: &[TableBinding<'_>],
+    has_opaque: bool,
+    set_clause: &str,
+    span: Span,
+) -> syn::Result<()> {
+    for raw_assign in split_top_level_commas(set_clause) {
+        let assign = raw_assign.trim();
+        if assign.is_empty() {
+            continue;
+        }
+        if let Some((raw_lhs, rhs)) = split_top_level_eq(assign) {
+            let lhs = raw_lhs.trim();
+            if lhs.starts_with('(') && lhs.ends_with(')') {
+                for raw_col in split_top_level_commas(&lhs[1..lhs.len() - 1]) {
+                    let col = clean_ident_segment(raw_col);
+                    if validate_simple_ident(&col).is_ok() {
+                        let _ = find_column(target_table, &col, span)?;
+                    }
+                }
+            } else if let Some(segs) = split_qualified_ref(lhs) {
+                match segs.as_slice() {
+                    [col] => {
+                        let _ = find_column(target_table, col, span)?;
+                    }
+                    [qual, col] => {
+                        if !bindings[0].qualifier.eq_ignore_ascii_case(qual) {
+                            return Err(syn::Error::new(
+                                span,
+                                format!(
+                                    "schema-check: unknown target table or alias '{qual}' in SET '{lhs}'"
+                                ),
+                            ));
+                        }
+                        let _ = find_column(target_table, col, span)?;
+                    }
+                    _ => {}
+                }
+            }
+            validate_clause_columns(schema, bindings, has_opaque, rhs, true, span)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_inline_sql_against_snapshot(
     schema: &SnapshotSchema,
     sql: &str,
@@ -1513,30 +1717,14 @@ pub(crate) fn check_inline_sql_against_snapshot(
                 allow_scalar,
                 span,
             )?;
-            for on_clause in &parsed_from.on_clauses {
-                validate_clause_columns(
-                    schema,
-                    &parsed_from.bindings,
-                    parsed_from.has_opaque,
-                    on_clause,
-                    true,
-                    span,
-                )?;
-            }
-            for using_clause in &parsed_from.using_clauses {
-                for raw_col in split_top_level_commas(using_clause) {
-                    let col = clean_ident_segment(raw_col);
-                    if validate_simple_ident(&col).is_ok() {
-                        let _ = resolve_column_ref(
-                            schema,
-                            &parsed_from.bindings,
-                            parsed_from.has_opaque,
-                            &col,
-                            span,
-                        )?;
-                    }
-                }
-            }
+            validate_from_join_clauses(
+                schema,
+                &parsed_from.bindings,
+                &parsed_from.on_clauses,
+                &parsed_from.using_clauses,
+                parsed_from.has_opaque,
+                span,
+            )?;
             if let Some(where_idx) = find_top_level_keyword(&upper, " WHERE ") {
                 let tail = &normalized[where_idx + " WHERE ".len()..];
                 let clause = trim_sql_tail(tail);
@@ -1576,7 +1764,15 @@ pub(crate) fn check_inline_sql_against_snapshot(
                 let clause = trim_sql_tail(tail);
                 validate_clause_columns(schema, &bindings, false, clause, true, span)?;
             }
-            validate_returning_clause(schema, &bindings, &normalized, &upper, result_ty, span)?;
+            validate_returning_clause(
+                schema,
+                &bindings,
+                false,
+                &normalized,
+                &upper,
+                result_ty,
+                span,
+            )?;
             return Ok(());
         }
     }
@@ -1640,7 +1836,15 @@ pub(crate) fn check_inline_sql_against_snapshot(
                 }
             }
         }
-        validate_returning_clause(schema, &bindings, &normalized, &upper, result_ty, span)?;
+        validate_returning_clause(
+            schema,
+            &bindings,
+            false,
+            &normalized,
+            &upper,
+            result_ty,
+            span,
+        )?;
         return Ok(());
     }
 
@@ -1653,8 +1857,27 @@ pub(crate) fn check_inline_sql_against_snapshot(
         let after_table = after_update[table_token.len()..].trim_start();
         let alias =
             extract_single_table_alias(after_table, &["SET", "FROM", "WHERE", "RETURNING"]);
-        let bindings = [single_table_binding(table, alias)];
-        let has_from = find_top_level_keyword(&upper, " FROM ").is_some();
+        let mut bindings = vec![single_table_binding(table, alias)];
+        let mut has_opaque = false;
+
+        if let Some(from_idx) = find_top_level_keyword(&upper, " FROM ") {
+            let from_tail = normalized[from_idx + " FROM ".len()..].trim_start();
+            let from_clause = trim_sql_tail_with_where(from_tail);
+            if !from_clause.trim().is_empty() {
+                let parsed_from = parse_from_bindings(schema, from_clause, span)?;
+                has_opaque = parsed_from.has_opaque;
+                bindings.extend(parsed_from.bindings);
+                validate_from_join_clauses(
+                    schema,
+                    &bindings,
+                    &parsed_from.on_clauses,
+                    &parsed_from.using_clauses,
+                    has_opaque,
+                    span,
+                )?;
+            }
+        }
+
         if let Some(set_idx) = find_top_level_keyword(&upper, " SET ") {
             let after_set = &normalized[set_idx + " SET ".len()..];
             let set_upper = after_set.to_ascii_uppercase();
@@ -1668,16 +1891,24 @@ pub(crate) fn check_inline_sql_against_snapshot(
             .min()
             .unwrap_or(after_set.len());
             let set_clause = strip_subquery_parens(&after_set[..end_idx]);
-            for col in extract_clause_lhs_columns(&set_clause) {
-                let _ = find_column(table, &col, span)?;
-            }
+            validate_update_set_clause(schema, table, &bindings, has_opaque, &set_clause, span)?;
         }
-        if !has_from && let Some(where_idx) = find_top_level_keyword(&upper, " WHERE ") {
+
+        if let Some(where_idx) = find_top_level_keyword(&upper, " WHERE ") {
             let tail = &normalized[where_idx + " WHERE ".len()..];
             let clause = trim_sql_tail(tail);
-            validate_clause_columns(schema, &bindings, false, clause, true, span)?;
+            validate_clause_columns(schema, &bindings, has_opaque, clause, true, span)?;
         }
-        validate_returning_clause(schema, &bindings, &normalized, &upper, result_ty, span)?;
+
+        validate_returning_clause(
+            schema,
+            &bindings,
+            has_opaque,
+            &normalized,
+            &upper,
+            result_ty,
+            span,
+        )?;
     }
 
     Ok(())

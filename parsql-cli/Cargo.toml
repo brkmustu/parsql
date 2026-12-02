@@ -27,7 +27,7 @@ anyhow = "1.0"
 
 # Migration & MCP framework
 parsql-migrations = { workspace = true }
-parsql-mcp = { path = "../parsql-mcp", version = "0.6.1", default-features = false }
+parsql-mcp = { path = "../parsql-mcp", version = "0.6.2", default-features = false }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

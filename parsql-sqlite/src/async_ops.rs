@@ -116,13 +116,20 @@ impl AsyncSqlitePool {
         F: FnOnce(&Transaction<'_>) -> ParsqlResult<R> + Send + 'static,
         R: Send + 'static,
     {
-        self.interact(move |conn| {
-            let tx = conn.transaction().map_err(map_sqlite_err)?;
-            let out = f(&tx)?;
-            tx.commit().map_err(map_sqlite_err)?;
-            Ok(out)
-        })
-        .await
+        self.interact(move |conn| crate::transactional_ops::with_transaction_err(conn, f))
+            .await
+    }
+
+    /// Executes a synchronous closure inside an automatic SQLite transaction with a custom
+    /// domain error type `E: From<ParsqlError>` (commit on `Ok`, rollback on `Err`).
+    pub async fn with_transaction_err<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        E: From<ParsqlError> + Send + 'static,
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T, E> + Send + 'static,
+    {
+        self.interact(move |conn| Ok(crate::transactional_ops::with_transaction_err(conn, f)))
+            .await?
     }
 
     /// Inserts a record and returns the number of affected rows.
