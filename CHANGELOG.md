@@ -2,7 +2,7 @@
 
 All notable changes to the `parsql` workspace are documented in this file.
 
-## [0.6.2] - Unreleased
+## [0.6.2] - 2026-12-04
 
 ### Added
 - **Atomic, Domain-Error-Friendly Transactions (`with_transaction`, `with_transaction_with`, `with_transaction_err`):**
@@ -12,6 +12,9 @@ All notable changes to the `parsql` workspace are documented in this file.
 - **Compile-Time `schema_check` Support for `UPDATE ... FROM ...` and `UNNEST(...) AS alias(col1, col2)`:**
   - Extended `TableBinding` with optional `virtual_columns` parsed from column-alias lists on `UNNEST(...) AS v(col1, col2)` (including `WITH ORDINALITY`) and parenthesized subqueries `(...) AS v(col1, col2)`.
   - Added full `UPDATE ... FROM ...` validation in `check_inline_sql_against_snapshot` (`parsql-macros::schema_check::sql_parser`) covering `SET` LHS/RHS expressions, `FROM`/`JOIN`/`ON`/`USING` bindings, `WHERE` predicates, and `RETURNING` projections.
+
+### Fixed
+- **Sequential Migration Gap Tracking (`parsql-migrations`):** Fixed `AsyncMigrationRunner::run_to_locked` and `MigrationRunner::run_to_locked` to record each newly applied migration in the in-memory `applied` map so sequential pending migrations no longer trigger a false `MigrationGap` error.
 
 ## [0.6.1] - 2026-12-01
 
